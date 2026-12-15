@@ -6,7 +6,7 @@ import { execSync } from "node:child_process";
 const MAX_DIFF_CHARS = 60_000;
 const AI_TIMEOUT_MS = 120_000;
 const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
-const DEFAULT_MODEL = "gemini-2.5-flash";
+const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const COMMENT_MARKER = "<!-- nitpick-review -->";
 const APPROVAL_MARKER = "<!-- nitpick-approval -->";
 
