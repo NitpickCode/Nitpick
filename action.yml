@@ -22,7 +22,7 @@ inputs:
     required: true
   model:
     description: Model name for the provider.
-    default: gemini-2.5-flash
+    default: gemini-3.5-flash-lite
 runs:
   using: node20
   main: dist/index.js
