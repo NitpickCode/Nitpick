@@ -1,4 +1,4 @@
-# Nitpick
+# Nitpick 
 
 A free, open-source AI code reviewer for pull requests. It looks for real bugs and security problems and ignores style, so there are no nitpicks about naming or formatting.
 
