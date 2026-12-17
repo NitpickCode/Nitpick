@@ -38773,7 +38773,7 @@ function runCli() {
     if (args.includes("--help") || args.includes("-h")) {
         console.log(`nitpick: free AI code review
 
-Usage: npx nitpick [--base <ref>] [--model <name>]
+Usage: npx nitpick-cli [--base <ref>] [--model <name>]
 
   (no flags)     review all uncommitted changes (git diff HEAD)
   --base <ref>   review the current branch against <ref> (git diff <ref>...HEAD)
