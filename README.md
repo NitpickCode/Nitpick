@@ -20,7 +20,7 @@ Use it as a GitHub Action or from the command line.
 
 1. Get a free API key from [Google AI Studio](https://aistudio.google.com/) and save it
    as a repository secret named `GEMINI_API_KEY`.
-2. Add `.GitHub/workflows/nitpick.yml`:
+2. Add `.github/workflows/nitpick.yml`:
 
 ```yaml
 name: Nitpick
@@ -46,7 +46,7 @@ jobs:
 
 ## Posting as your own bot
 
-By default the review is posted with the workflow's `GitHub_TOKEN`, as `GitHub-actions[bot]`.
+By default the review is posted with the workflow's `GITHUB_TOKEN`, as `github-actions[bot]`.
 GitHub doesn't let that token approve pull requests unless you turn on
 **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**.
 Without it, the approval step is skipped with a warning.
@@ -100,7 +100,7 @@ one human approval in your branch rules, because an approval from the bot is adv
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `GitHub-token` | `${{ GitHub.token }}` | Token used to read the pull request. |
+| `github-token` | `${{ github.token }}` | Token used to read the pull request. |
 | `ai-api-key` | none, required | API key for the AI provider. |
 | `ai-base-url` | `https://generativelanguage.googleapis.com/v1beta/openai` | Any OpenAI-compatible endpoint. |
 | `model` | `gemini-3.5-flash-lite` | Model name for the provider. |
