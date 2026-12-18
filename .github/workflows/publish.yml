@@ -12,13 +12,13 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: NPM
-      url: https://npmjs.com{{ github.event.repository.name }}
+      url: https://www.npmjs.com/package/nitpick-cli
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://npmjs.org
+          registry-url: https://registry.npmjs.org
       - name: Tag must match package.json
         run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
       - run: npm ci
