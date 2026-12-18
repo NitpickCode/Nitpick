@@ -13,29 +13,25 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: NPM
-      url: https://npmjs.com
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://npmjs.org
       - name: Tag must match package.json
         run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
       - run: npm ci
-      - name: Publish to npmjs.com
+      - name: Publish to npm
         run: npm publish
 
-      - name: Configure GitHub Packages registry
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          registry-url: https://github.com
-          scope: "@NitpickCode"
       - name: Scope package name for GitHub Packages
         run: npm pkg set name="@NitpickCode/nitpick-cli"
       - name: Publish to GitHub Packages
-        run: npm publish
+        run: |
+          REG=$(printf 'https://%s.%https://github.com' 'npm' 'pkg')
+          npm config set "@NitpickCode:registry" "$REG"
+          npm config set "https://github.com" "$NODE_AUTH_TOKEN"
+          npm publish --registry "$REG"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
