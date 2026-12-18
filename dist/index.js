@@ -38398,6 +38398,55 @@ function wrappy (fn, cb) {
 
 /***/ }),
 
+/***/ 7391:
+/***/ ((__unused_webpack_module, exports) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.parseCliOptions = parseCliOptions;
+const VALUE_OPTIONS = ["--base", "--model"];
+function missingValue(name) {
+    return new Error(`Missing value for ${name}. Usage: npx nitpick [--base <ref>] [--model <name>]`);
+}
+/**
+ * Parse the CLI flags. Both `--base main` and `--base=main` are accepted.
+ * A flag with no value (`--base`, `--base=`, or `--base --model x`) is a
+ * usage error: silently falling back to `git diff HEAD`, or treating the
+ * next flag as the value, reviews the wrong diff without telling the user.
+ */
+function parseCliOptions(args) {
+    const options = { help: false };
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === "--help" || arg === "-h") {
+            options.help = true;
+            continue;
+        }
+        for (const name of VALUE_OPTIONS) {
+            if (arg === name) {
+                const value = args[i + 1];
+                if (!value || value.startsWith("-"))
+                    throw missingValue(name);
+                options[name.slice(2)] = value;
+                i++;
+                break;
+            }
+            if (arg.startsWith(`${name}=`)) {
+                const value = arg.slice(name.length + 1);
+                if (!value)
+                    throw missingValue(name);
+                options[name.slice(2)] = value;
+                break;
+            }
+        }
+    }
+    return options;
+}
+
+
+/***/ }),
+
 /***/ 9407:
 /***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
 
@@ -38441,6 +38490,7 @@ const core = __importStar(__nccwpck_require__(7484));
 const github = __importStar(__nccwpck_require__(3228));
 const auth_app_1 = __nccwpck_require__(8594);
 const node_child_process_1 = __nccwpck_require__(1421);
+const cli_args_1 = __nccwpck_require__(7391);
 const MAX_DIFF_CHARS = 60_000;
 const AI_TIMEOUT_MS = 120_000;
 const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
@@ -38765,12 +38815,15 @@ async function runAction() {
 }
 // ---------- CLI mode ----------
 function runCli() {
-    const args = process.argv.slice(2);
-    const opt = (name) => {
-        const i = args.indexOf(name);
-        return i >= 0 ? args[i + 1] : undefined;
-    };
-    if (args.includes("--help") || args.includes("-h")) {
+    let options;
+    try {
+        options = (0, cli_args_1.parseCliOptions)(process.argv.slice(2));
+    }
+    catch (err) {
+        console.error(err.message);
+        process.exit(2);
+    }
+    if (options.help) {
         console.log(`nitpick: free AI code review
 
 Usage: npx nitpick [--base <ref>] [--model <name>]
@@ -38782,7 +38835,7 @@ Env: AI_BASE_URL, AI_API_KEY, NITPICK_MODEL
 Exits with code 1 if any issue is found.`);
         return Promise.resolve();
     }
-    const base = opt("--base");
+    const base = options.base;
     const cmd = base ? `git diff ${JSON.stringify(base)}...HEAD` : "git diff HEAD";
     let diff = "";
     try {
@@ -38798,7 +38851,7 @@ Exits with code 1 if any issue is found.`);
     }
     const baseURL = process.env.AI_BASE_URL || DEFAULT_BASE_URL;
     const apiKey = process.env.AI_API_KEY || "";
-    const model = opt("--model") || process.env.NITPICK_MODEL || DEFAULT_MODEL;
+    const model = options.model || process.env.NITPICK_MODEL || DEFAULT_MODEL;
     if (!apiKey) {
         console.error("Set AI_API_KEY to your provider key (Gemini, Groq, OpenRouter or a local Ollama).");
         process.exit(2);

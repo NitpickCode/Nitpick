@@ -2,6 +2,7 @@ import * as core from "@actions/core";
 import * as github from "@actions/github";
 import { createAppAuth } from "@octokit/auth-app";
 import { execSync } from "node:child_process";
+import { parseCliOptions } from "./cli-args";
 
 const MAX_DIFF_CHARS = 60_000;
 const AI_TIMEOUT_MS = 120_000;
@@ -402,12 +403,14 @@ async function runAction() {
 // ---------- CLI mode ----------
 
 function runCli(): Promise<void> {
-  const args = process.argv.slice(2);
-  const opt = (name: string) => {
-    const i = args.indexOf(name);
-    return i >= 0 ? args[i + 1] : undefined;
-  };
-  if (args.includes("--help") || args.includes("-h")) {
+  let options;
+  try {
+    options = parseCliOptions(process.argv.slice(2));
+  } catch (err) {
+    console.error((err as Error).message);
+    process.exit(2);
+  }
+  if (options.help) {
     console.log(`nitpick: free AI code review
 
 Usage: npx nitpick [--base <ref>] [--model <name>]
@@ -420,7 +423,7 @@ Exits with code 1 if any issue is found.`);
     return Promise.resolve();
   }
 
-  const base = opt("--base");
+  const base = options.base;
   const cmd = base ? `git diff ${JSON.stringify(base)}...HEAD` : "git diff HEAD";
   let diff = "";
   try {
@@ -436,7 +439,7 @@ Exits with code 1 if any issue is found.`);
 
   const baseURL = process.env.AI_BASE_URL || DEFAULT_BASE_URL;
   const apiKey = process.env.AI_API_KEY || "";
-  const model = opt("--model") || process.env.NITPICK_MODEL || DEFAULT_MODEL;
+  const model = options.model || process.env.NITPICK_MODEL || DEFAULT_MODEL;
   if (!apiKey) {
     console.error("Set AI_API_KEY to your provider key (Gemini, Groq, OpenRouter or a local Ollama).");
     process.exit(2);
