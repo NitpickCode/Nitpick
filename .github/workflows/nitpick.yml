@@ -2,13 +2,19 @@ name: Nitpick
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: read
+  issues: read
   pull-requests: write
+  checks: read
 
 jobs:
   review:
+    name: Nitpick
     runs-on: ubuntu-latest
     steps:
       - uses: NitpickCode/nitpick@v1

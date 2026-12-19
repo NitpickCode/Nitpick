@@ -25,15 +25,21 @@ Use it as a GitHub Action or from the command line.
 ```yaml
 name: Nitpick
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: read
+  issues: read
   pull-requests: write
+  checks: read
 
 jobs:
   review:
+    name: Nitpick
     runs-on: ubuntu-latest
     steps:
       - uses: NitpickCode/nitpick@v1
@@ -41,8 +47,15 @@ jobs:
           ai-api-key: ${{ secrets.GEMINI_API_KEY }}
 ```
 
-3. Open a pull request. Nitpick posts one comment with what it found and a suggested
-   fix, and the check fails if it finds anything.
+3. Open a pull request. Nitpick posts a review comment unless all checks on the PR's
+   head commit have passed, it found no issues, and it confirmed the requested change
+   is addressed. It then posts an approval. If checks are still running, Nitpick says
+   it is waiting; when the `CI` workflow completes, Nitpick runs again. Failing checks
+   are named in the comment and prevent approval.
+
+The workflow needs `checks: read` to inspect check runs. If you use a GitHub App
+(`app-id` and `private-key`), grant the App **Checks: Read-only** permission as well
+as the permissions listed below.
 
 ## Posting as your own bot
 
@@ -52,8 +65,9 @@ GitHub doesn't let that token approve pull requests unless you turn on
 Without it, the approval step is skipped with a warning.
 
 To post and approve as your own bot instead, create a GitHub App with
-**Pull requests: Read & write** and **Contents: Read-only**, install it on the repository,
-then add the App ID and private key as secrets.
+**Pull requests: Read & write**, **Issues: Read & write**, **Checks: Read-only**, and
+**Contents: Read-only**,
+install it on the repository, then add the App ID and private key as secrets.
 
 ```yaml
       - uses: NitpickCode/nitpick@v1
@@ -68,6 +82,7 @@ The private key must be the whole `.pem` file, including the `-----BEGIN RSA PRI
 ## What it does
 
 - Posts one comment per pull request listing each issue with a suggested fix, and updates it on every push instead of adding another.
+- Checks whether the change addresses its linked closing issue, or the pull request title and description when no issue is linked; it does not approve if the goal is unaddressed or unclear.
 - Fails the check when it finds anything, medium severity included.
 - Approves when it finds nothing, and dismisses its own earlier approval if a later commit introduces a problem.
 - Fails closed: an unparseable model reply, a dropped finding, or a diff over 60,000 characters never counts as an approval.
@@ -100,7 +115,7 @@ one human approval in your branch rules, because an approval from the bot is adv
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `GitHub-token` | `${{ GitHub.token }}` | Token used to read the pull request. |
+| `GitHub-token` | `${{ GitHub.token }}` | Token used to read the pull request and linked issues. |
 | `ai-api-key` | none, required | API key for the AI provider. |
 | `ai-base-url` | `https://generativelanguage.googleapis.com/v1beta/openai` | Any OpenAI-compatible endpoint. |
 | `model` | `gemini-3.5-flash-lite` | Model name for the provider. |
