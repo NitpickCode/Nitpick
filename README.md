@@ -25,16 +25,21 @@ Use it as a GitHub Action or from the command line.
 ```yaml
 name: Nitpick
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: read
   issues: read
   pull-requests: write
+  checks: read
 
 jobs:
   review:
+    name: Nitpick
     runs-on: ubuntu-latest
     steps:
       - uses: NitpickCode/nitpick@v1
@@ -42,8 +47,15 @@ jobs:
           ai-api-key: ${{ secrets.GEMINI_API_KEY }}
 ```
 
-3. Open a pull request. Nitpick posts one comment with what it found and a suggested
-   fix, and the check fails if it finds anything.
+3. Open a pull request. Nitpick posts a review comment unless all checks on the PR's
+   head commit have passed, it found no issues, and it confirmed the requested change
+   is addressed. It then posts an approval. If checks are still running, Nitpick says
+   it is waiting; when the `CI` workflow completes, Nitpick runs again. Failing checks
+   are named in the comment and prevent approval.
+
+The workflow needs `checks: read` to inspect check runs. If you use a GitHub App
+(`app-id` and `private-key`), grant the App **Checks: Read-only** permission as well
+as the permissions listed below.
 
 ## Posting as your own bot
 
@@ -53,7 +65,8 @@ GitHub doesn't let that token approve pull requests unless you turn on
 Without it, the approval step is skipped with a warning.
 
 To post and approve as your own bot instead, create a GitHub App with
-**Pull requests: Read & write**, **Issues: Read & write**, and **Contents: Read-only**,
+**Pull requests: Read & write**, **Issues: Read & write**, **Checks: Read-only**, and
+**Contents: Read-only**,
 install it on the repository, then add the App ID and private key as secrets.
 
 ```yaml

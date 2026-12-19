@@ -9,6 +9,8 @@ const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/opena
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const COMMENT_MARKER = "<!-- nitpick-review -->";
 const APPROVAL_MARKER = "<!-- nitpick-approval -->";
+const NITPICK_CHECK_NAME = "Nitpick";
+const NITPICK_BOT_LOGIN = "Nitpick-Bot";
 
 type Severity = "critical" | "high" | "medium";
 interface Finding {
@@ -42,6 +44,13 @@ interface ReviewOutcome {
   parsed: boolean;
   /** The diff was too large and only part of it was reviewed. */
   truncated: boolean;
+}
+interface ActionPullRequest {
+  number: number;
+  title: string;
+  body: string;
+  html_url?: string;
+  head: { sha: string };
 }
 
 const SYSTEM_PROMPT = `You are Nitpick, a senior engineer reviewing a code diff.
@@ -319,12 +328,54 @@ async function runAction() {
   const apiKey = core.getInput("ai-api-key") || process.env.AI_API_KEY || "";
   const model = core.getInput("model") || DEFAULT_MODEL;
 
-  const pr = github.context.payload.pull_request;
+  const { owner, repo } = github.context.repo;
+  const lookupOctokit = github.getOctokit(githubToken);
+  let pr: ActionPullRequest | undefined;
+  const pullRequestEvent = github.context.payload.pull_request;
+  if (pullRequestEvent) {
+    pr = {
+      number: pullRequestEvent.number,
+      title: pullRequestEvent.title,
+      body: pullRequestEvent.body ?? "",
+      html_url: pullRequestEvent.html_url,
+      head: { sha: pullRequestEvent.head.sha },
+    };
+  }
+  if (github.context.eventName === "workflow_run") {
+    const headSha = github.context.payload.workflow_run?.head_sha;
+    if (!headSha) {
+      core.info("workflow_run did not include a head SHA; nothing to review.");
+      return;
+    }
+    const { data: associatedPullRequests } =
+      await lookupOctokit.rest.repos.listPullRequestsAssociatedWithCommit({
+        owner,
+        repo,
+        commit_sha: headSha,
+        per_page: 100,
+      });
+    const associatedPullRequest = associatedPullRequests.find(
+      (candidate) => candidate.state === "open" && candidate.head.sha === headSha
+    );
+    if (!associatedPullRequest) {
+      core.info(`No open pull request found for workflow_run head ${headSha}.`);
+      return;
+    }
+    pr = {
+      number: associatedPullRequest.number,
+      title: associatedPullRequest.title,
+      body: associatedPullRequest.body ?? "",
+      html_url: associatedPullRequest.html_url,
+      head: { sha: associatedPullRequest.head.sha },
+    };
+  }
   if (!pr) {
-    core.setFailed("Nitpick only runs on pull_request events.");
+    core.setFailed("Nitpick only runs on pull_request_target or workflow_run events.");
     return;
   }
-  const { owner, repo } = github.context.repo;
+
+  const postToken = await getToken(githubToken, appId, privateKey, owner, repo);
+  const octokit = github.getOctokit(postToken);
 
   if (!apiKey) {
     core.setFailed(
@@ -332,9 +383,6 @@ async function runAction() {
     );
     return;
   }
-
-  const postToken = await getToken(githubToken, appId, privateKey, owner, repo);
-  const octokit = github.getOctokit(postToken);
 
   const linkedIssueData = await octokit.graphql<{
     repository: {
@@ -389,6 +437,27 @@ async function runAction() {
   const outcome = await reviewDiff(diff, baseURL, apiKey, model, intentContext);
   const { result, parsed, truncated } = outcome;
   const complete = parsed && !truncated;
+  const { data: checkRuns } = await octokit.rest.checks.listForRef({
+    owner,
+    repo,
+    ref: pr.head.sha,
+    per_page: 100,
+  });
+  const otherCheckRuns = checkRuns.check_runs.filter(
+    (checkRun) => checkRun.name !== NITPICK_CHECK_NAME
+  );
+  const failedChecks = otherCheckRuns.filter(
+    (checkRun) =>
+      checkRun.status === "completed" &&
+      !["success", "neutral", "skipped"].includes(checkRun.conclusion ?? "")
+  );
+  const pendingChecks = otherCheckRuns.filter((checkRun) => checkRun.status !== "completed");
+  const ciStatus =
+    failedChecks.length > 0
+      ? "failing"
+      : pendingChecks.length > 0 || otherCheckRuns.length === 0
+        ? "pending"
+        : "passed";
   core.info(
     `Nitpick found ${result.findings.length} issue(s)` +
       `${truncated ? " (diff truncated)" : ""}${parsed ? "" : " (unparseable response)"}.`
@@ -396,6 +465,17 @@ async function runAction() {
 
   const body = buildComment(outcome);
   const intentConfirmed = !result.intent || result.intent.status === "addressed";
+  const canApprove =
+    result.findings.length === 0 && complete && intentConfirmed && ciStatus === "passed";
+  const ciNote =
+    ciStatus === "failing"
+      ? `\n\n**CI is failing.** Failed checks: ${[
+          ...new Set(failedChecks.map((checkRun) => checkRun.name)),
+        ].join(", ")}.`
+      : ciStatus === "pending"
+        ? "\n\n**Nitpick is waiting on CI.** Checks are still running or no check runs are available yet."
+        : "";
+  const commentBody = `${body}${ciNote}`;
 
   // Create or update the single Nitpick comment.
   const comments = await octokit.paginate(octokit.rest.issues.listComments, {
@@ -410,14 +490,19 @@ async function runAction() {
       owner,
       repo,
       comment_id: existing.id,
-      body,
+      body: commentBody,
     });
-  } else if (result.findings.length > 0 || !complete || !intentConfirmed) {
+  } else if (
+    result.findings.length > 0 ||
+    !complete ||
+    !intentConfirmed ||
+    ciStatus !== "passed"
+  ) {
     await octokit.rest.issues.createComment({
       owner,
       repo,
       issue_number: pr.number,
-      body,
+      body: commentBody,
     });
   }
 
@@ -431,6 +516,35 @@ async function runAction() {
   const ourApprovals = reviews.filter(
     (r) => r.state === "APPROVED" && r.body?.includes(APPROVAL_MARKER)
   );
+  const latestNitpickReview = reviews
+    .filter(
+      (review) =>
+        review.commit_id === pr.head.sha &&
+        review.user?.login.toLowerCase() === NITPICK_BOT_LOGIN.toLowerCase()
+    )
+    .sort(
+      (a, b) =>
+        Date.parse(b.submitted_at ?? "1970-01-01T00:00:00Z") -
+        Date.parse(a.submitted_at ?? "1970-01-01T00:00:00Z")
+    )[0];
+  const postReview = async (
+    event: "APPROVE" | "COMMENT",
+    reviewBody: string
+  ): Promise<void> => {
+    const state = event === "APPROVE" ? "APPROVED" : "COMMENTED";
+    if (latestNitpickReview?.state === state) {
+      core.info(`Nitpick already posted a ${event} review for this commit.`);
+      return;
+    }
+    await octokit.rest.pulls.createReview({
+      owner,
+      repo,
+      pull_number: pr.number,
+      commit_id: pr.head.sha,
+      event,
+      body: reviewBody,
+    });
+  };
 
   if (result.findings.length > 0) {
     // Problems found: withdraw any earlier approval and fail the check.
@@ -447,6 +561,7 @@ async function runAction() {
         core.warning(`Could not dismiss earlier approval: ${(err as Error).message}`);
       }
     }
+    await postReview("COMMENT", commentBody);
     core.setFailed(`Nitpick found ${result.findings.length} issue(s).`);
     return;
   }
@@ -466,6 +581,7 @@ async function runAction() {
         core.warning(`Could not dismiss earlier approval: ${(err as Error).message}`);
       }
     }
+    await postReview("COMMENT", commentBody);
     core.setFailed(
       truncated
         ? "Nitpick did not approve: the diff was truncated, so only part of the change was reviewed."
@@ -488,24 +604,27 @@ async function runAction() {
         core.warning(`Could not dismiss earlier approval: ${(err as Error).message}`);
       }
     }
+    await postReview("COMMENT", commentBody);
     core.setFailed("Nitpick did not approve: it could not confirm the intended problem is fixed.");
     return;
   }
 
-  // Coast is clear: approve, unless we already approved this exact commit.
-  if (ourApprovals.some((r) => r.commit_id === pr.head.sha)) {
-    core.info("Already approved this commit.");
+  if (!canApprove) {
+    await postReview("COMMENT", commentBody);
+    if (ciStatus === "failing") {
+      core.info(
+        `Nitpick did not approve because CI is failing: ${failedChecks.map((checkRun) => checkRun.name).join(", ")}.`
+      );
+    } else {
+      core.info("Nitpick did not approve because it is waiting on CI.");
+    }
     return;
   }
   try {
-    await octokit.rest.pulls.createReview({
-      owner,
-      repo,
-      pull_number: pr.number,
-      commit_id: pr.head.sha,
-      event: "APPROVE",
-      body: `${APPROVAL_MARKER}\n✅ Nitpick found no real issues and confirmed the intended problem is addressed.`,
-    });
+    await postReview(
+      "APPROVE",
+      `${APPROVAL_MARKER}\n✅ Nitpick found no real issues, confirmed the intended problem is addressed, and all checks passed.`
+    );
   } catch (err) {
     core.warning(`Could not post approval: ${(err as Error).message}`);
   }
