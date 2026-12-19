@@ -208,4 +208,3 @@ npm run build   # bundles to dist/, which must be committed for the Action to ru
 ## License
 
 MIT
-
