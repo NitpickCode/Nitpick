@@ -6,7 +6,7 @@ branding:
   color: yellow
 inputs:
   github-token:
-    description: Token used to read the PR and post the review.
+    description: Token used to read the PR and linked issues, and post the review.
     default: ${{ github.token }}
   app-id:
     description: Optional GitHub App ID, so reviews post as Nitpick-Bot.

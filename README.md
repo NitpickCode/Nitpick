@@ -30,6 +30,7 @@ on:
 
 permissions:
   contents: read
+  issues: read
   pull-requests: write
 
 jobs:
@@ -52,8 +53,8 @@ GitHub doesn't let that token approve pull requests unless you turn on
 Without it, the approval step is skipped with a warning.
 
 To post and approve as your own bot instead, create a GitHub App with
-**Pull requests: Read & write** and **Contents: Read-only**, install it on the repository,
-then add the App ID and private key as secrets.
+**Pull requests: Read & write**, **Issues: Read & write**, and **Contents: Read-only**,
+install it on the repository, then add the App ID and private key as secrets.
 
 ```yaml
       - uses: NitpickCode/nitpick@v1
@@ -68,6 +69,7 @@ The private key must be the whole `.pem` file, including the `-----BEGIN RSA PRI
 ## What it does
 
 - Posts one comment per pull request listing each issue with a suggested fix, and updates it on every push instead of adding another.
+- Checks whether the change addresses its linked closing issue, or the pull request title and description when no issue is linked; it does not approve if the goal is unaddressed or unclear.
 - Fails the check when it finds anything, medium severity included.
 - Approves when it finds nothing, and dismisses its own earlier approval if a later commit introduces a problem.
 - Fails closed: an unparseable model reply, a dropped finding, or a diff over 60,000 characters never counts as an approval.
@@ -100,7 +102,7 @@ one human approval in your branch rules, because an approval from the bot is adv
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `GitHub-token` | `${{ GitHub.token }}` | Token used to read the pull request. |
+| `GitHub-token` | `${{ GitHub.token }}` | Token used to read the pull request and linked issues. |
 | `ai-api-key` | none, required | API key for the AI provider. |
 | `ai-base-url` | `https://generativelanguage.googleapis.com/v1beta/openai` | Any OpenAI-compatible endpoint. |
 | `model` | `gemini-3.5-flash-lite` | Model name for the provider. |
