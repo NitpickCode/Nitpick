@@ -6,7 +6,6 @@ on:
 permissions:
   contents: read
   id-token: write
-  packages: write
 
 jobs:
   publish:
@@ -23,15 +22,5 @@ jobs:
       - run: npm ci
       - name: Publish to npm
         run: npm publish
-
-      - name: Publish to GitHub Packages
-        run: |
-          HOST="npm.pkg.github"".com"
-          REG="https://$HOST"
-          npm config set "@NitpickCode:registry" "$REG"
-          npm config set "//$HOST/:_authToken" "$NODE_AUTH_TOKEN"
-          npm publish --registry "$REG"
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 
