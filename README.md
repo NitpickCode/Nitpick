@@ -66,6 +66,13 @@ If `NITPICK_REVIEW_TOKEN` is missing, invalid, or expired, Nitpick logs a warnin
 falls back to `GITHUB_TOKEN` for COMMENT reviews only; it will never approve with the
 fallback token.
 
+### Deprecated: GitHub Actions bot reviews
+
+The former setup that posted reviews as `GitHub-actions[bot]` using only `GITHUB_TOKEN`
+is deprecated. Without a valid `review-token`, Nitpick now uses `GITHUB_TOKEN` only for
+comment writes and never approves. Configure `NITPICK_REVIEW_TOKEN` for bot-authored
+reviews and approvals.
+
 ### Sure-o-meter and human review
 
 Every review starts with a 0-100 score and short explanations for risk, size, and model
