@@ -46,7 +46,15 @@ test("sensitive paths force high risk", () => {
 test("missing description or goal verification needs human review", () => {
   const result = calculateSureOMeter({ ...base, statedGoalPresent: false });
   assert.equal(result.humanReviewNeeded, true);
+  assert.equal(result.score, 70);
+  assert.equal(result.intentCapApplied, true);
   assert.ok(result.humanReviewReasons.some((reason) => reason.includes("stated goal")));
+});
+
+test("unverified intent caps the score at 70", () => {
+  const result = calculateSureOMeter({ ...base, intentVerified: false });
+  assert.equal(result.score, 70);
+  assert.equal(result.intentCapApplied, true);
 });
 
 test("findings need human review", () => {

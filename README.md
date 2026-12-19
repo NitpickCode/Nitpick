@@ -73,13 +73,22 @@ confidence. Risk is `low`, `medium`, or `high`; sensitive paths (including workf
 permissions, package manifests, migrations, and Nitpick's review logic) force high
 risk. Small changes are under 100 changed lines and fewer than 5 files; changes over
 400 lines are large, and other changes are medium. Risk and size can lower but never
-raise the model's confidence. Human review is required for high risk, large changes,
-a score below 80, unverified intent or a missing stated goal, or any findings.
+raise the model's confidence. If the goal is missing or intent cannot be verified,
+the score is capped at 70 and the meter explains the cap. Human review is required
+for high risk, large changes, a score below 80, unverified intent or a missing stated
+goal, or any findings.
 
 Set `human-reviewers` to a comma-separated list of GitHub usernames and/or team slugs.
 When it is empty, Nitpick requests CODEOWNERS for the changed files, falling back to
-the repository owner. It will not request the PR author, `nitpick-ai`, or reviewers
-who already reviewed the head commit or have already been requested.
+the repository owner only for user-owned repositories. It will not request the PR
+author, repository-owning organisation, `nitpick-ai`, or reviewers who already
+reviewed the head commit or have already been requested. If no eligible reviewer
+remains, it skips the request and identifies the `human-reviewers` input in the status
+comment.
+
+Nitpick maintains one sticky status comment and edits it in place. It posts a review
+only for an initial verdict or when the verdict changes between COMMENT and APPROVE;
+the review body points to the sticky comment instead of duplicating its body.
 
 ### Optional: GitHub App credentials (deprecated)
 

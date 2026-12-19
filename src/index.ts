@@ -14,7 +14,8 @@ const MAX_DIFF_CHARS = 60_000;
 const AI_TIMEOUT_MS = 120_000;
 const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
-const COMMENT_MARKER = "<!-- nitpick-review -->";
+const COMMENT_MARKER = "<!-- nitpick-status -->";
+const LEGACY_COMMENT_MARKER = "<!-- nitpick-review -->";
 const APPROVAL_MARKER = "<!-- nitpick-approval -->";
 
 type Severity = "critical" | "high" | "medium";
@@ -308,6 +309,9 @@ function formatSureOMeter(meter: SureOMeter): string {
     `- Risk: ${meter.risk} — ${meter.riskReason}`,
     `- Size: ${meter.size} — ${meter.linesChanged} lines across ${meter.filesChanged} file(s).`,
     `- Model confidence: ${meter.modelConfidence}/100; the final score cannot exceed this signal.`,
+    ...(meter.intentCapApplied
+      ? [`- Intent verification: ${meter.intentCapReason}; score capped at 70.`]
+      : []),
     ...(meter.humanReviewReasons.length
       ? [`- Human review reason(s): ${meter.humanReviewReasons.join(" ")}`]
       : ["- No human review trigger was detected."]),
@@ -671,7 +675,8 @@ async function runAction() {
   const outcome = await reviewDiff(diff, baseURL, apiKey, model, intentContext, true);
   const { result, parsed, truncated } = outcome;
   const complete = parsed && !truncated;
-  const [checkRunsResponse, changedFiles, existingReviews, pullDetails] = await Promise.all([
+  const [checkRunsResponse, changedFiles, existingReviews, pullDetails, repositoryDetails] =
+    await Promise.all([
     readOctokit.rest.checks.listForRef({
       owner,
       repo,
@@ -695,6 +700,7 @@ async function runAction() {
       repo,
       pull_number: pr.number,
     }),
+    readOctokit.rest.repos.get({ owner, repo }),
   ]);
   const { data: checkRuns } = checkRunsResponse;
   const { data: prDetails } = pullDetails;
@@ -749,8 +755,11 @@ async function runAction() {
   let reviewerTargets = reviewersFromInput;
   if (meter.humanReviewNeeded && reviewerTargets.length === 0) {
     reviewerTargets = await getCodeOwnerTargets(readOctokit, owner, repo, filesChanged);
-    if (reviewerTargets.length === 0) reviewerTargets = [{ kind: "user", login: owner }];
+    if (reviewerTargets.length === 0 && repositoryDetails.data.owner.type === "User") {
+      reviewerTargets = [{ kind: "user", login: repositoryDetails.data.owner.login }];
+    }
   }
+  const ownerIsOrganisation = repositoryDetails.data.owner.type === "Organization";
   const authorLogin = prDetails.user?.login?.toLowerCase();
   const reviewedLogins = new Set(
     existingReviews
@@ -769,6 +778,7 @@ async function runAction() {
     if (
       !login ||
       login === authorLogin ||
+      (ownerIsOrganisation && login === owner.toLowerCase()) ||
       login === postingLogin.toLowerCase() ||
       login === NITPICK_BOT_LOGIN.toLowerCase() ||
       login === LEGACY_NITPICK_BOT_LOGIN.toLowerCase()
@@ -785,7 +795,8 @@ async function runAction() {
       target.kind === "team" ? `@${owner}/${target.login}` : `@${target.login}`
     );
     if (eligibleReviewers.length === 0) {
-      reviewerRequestNote = "No additional eligible reviewers were available to request.";
+      reviewerRequestNote =
+        "No eligible reviewers were available to request. Configure the `human-reviewers` input with usernames and/or team slugs.";
     } else {
       try {
         await withWriteFallback((client) =>
@@ -838,13 +849,11 @@ async function runAction() {
     issue_number: pr.number,
     per_page: 100,
   });
-  const existing = comments.find((comment) => comment.body?.includes(COMMENT_MARKER));
-  const shouldPostComment =
-    !approvalEligible ||
-    result.findings.length > 0 ||
-    !complete ||
-    !intentVerified ||
-    ciStatus !== "passed";
+  const existing = comments.find(
+    (comment) =>
+      comment.body?.includes(COMMENT_MARKER) ||
+      comment.body?.includes(LEGACY_COMMENT_MARKER)
+  );
   if (existing) {
     await withWriteFallback((client) =>
       client.rest.issues.updateComment({
@@ -854,7 +863,7 @@ async function runAction() {
         body: commentBody,
       })
     );
-  } else if (shouldPostComment) {
+  } else {
     await withWriteFallback((client) =>
       client.rest.issues.createComment({
         owner,
@@ -893,15 +902,10 @@ async function runAction() {
     }
   };
   const postReview = async (
-    event: "APPROVE" | "COMMENT",
-    reviewBody: string
+    event: "APPROVE" | "COMMENT"
   ): Promise<void> => {
     await withWriteFallback(async (client) => {
       const eventToPost = event === "APPROVE" && commentOnly ? "COMMENT" : event;
-      const bodyToPost =
-        eventToPost === "COMMENT" && event === "APPROVE"
-          ? `${commentBody}\n\n**Approval is disabled:** the review credential was rejected; this is a comment-only review.`
-          : reviewBody;
       if (event === "APPROVE" && eventToPost === "COMMENT") {
         await dismissEarlierApprovals(
           "Nitpick could not approve because the review credential was rejected."
@@ -910,10 +914,12 @@ async function runAction() {
       const latestReview = existingReviews
         .filter(
           (review) =>
-            review.commit_id === pr.head.sha &&
             review.user?.login &&
-            (review.user.login.toLowerCase() === postingLogin.toLowerCase() ||
-              review.user.login.toLowerCase() === LEGACY_NITPICK_BOT_LOGIN.toLowerCase())
+            [
+              postingLogin,
+              NITPICK_BOT_LOGIN,
+              LEGACY_NITPICK_BOT_LOGIN,
+            ].some((login) => review.user?.login?.toLowerCase() === login.toLowerCase())
         )
         .sort(
           (a, b) =>
@@ -922,9 +928,13 @@ async function runAction() {
         )[0];
       const expectedState = eventToPost === "APPROVE" ? "APPROVED" : "COMMENTED";
       if (latestReview?.state === expectedState) {
-        core.info(`Nitpick already posted a ${eventToPost} review for this commit.`);
+        core.info(`Nitpick's latest review already has the ${eventToPost} verdict.`);
         return;
       }
+      const bodyToPost =
+        eventToPost === "APPROVE"
+          ? `${formatSureOMeter(meter)}\n\n${APPROVAL_MARKER}\n✅ Nitpick found no real issues, confirmed the intended problem is addressed, and all checks passed.`
+          : `${formatSureOMeter(meter)}\n\nNitpick verdict: COMMENT. See the sticky status comment for findings, CI status, and reviewer details.`;
       await client.rest.pulls.createReview({
         owner,
         repo,
@@ -938,14 +948,14 @@ async function runAction() {
 
   if (result.findings.length > 0) {
     await dismissEarlierApprovals("Nitpick found new issues in a later commit.");
-    await postReview("COMMENT", commentBody);
+    await postReview("COMMENT");
     core.setFailed(`Nitpick found ${result.findings.length} issue(s).`);
     return;
   }
 
   if (!complete) {
     await dismissEarlierApprovals("Nitpick could not complete a review of this commit.");
-    await postReview("COMMENT", commentBody);
+    await postReview("COMMENT");
     core.setFailed(
       truncated
         ? "Nitpick did not approve: the diff was truncated, so only part of the change was reviewed."
@@ -956,14 +966,14 @@ async function runAction() {
 
   if (!intentVerified) {
     await dismissEarlierApprovals("Nitpick could not verify the stated goal for this change.");
-    await postReview("COMMENT", commentBody);
+    await postReview("COMMENT");
     core.info("Nitpick did not approve because the stated goal could not be verified.");
     return;
   }
 
   if (!approvalEligible || commentOnly) {
     await dismissEarlierApprovals("Nitpick could not safely approve this commit.");
-    await postReview("COMMENT", commentBody);
+    await postReview("COMMENT");
     if (ciStatus === "failing") {
       core.info(
         `Nitpick did not approve because CI is failing: ${failedChecks.map((checkRun) => checkRun.name).join(", ")}.`
@@ -977,10 +987,7 @@ async function runAction() {
     }
     return;
   }
-  await postReview(
-    "APPROVE",
-    `${formatSureOMeter(meter)}\n\n${APPROVAL_MARKER}\n✅ Nitpick found no real issues, confirmed the intended problem is addressed, and all checks passed.`
-  );
+  await postReview("APPROVE");
 }
 
 // ---------- CLI mode ----------
