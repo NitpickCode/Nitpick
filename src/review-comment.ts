@@ -47,6 +47,12 @@ export function formatSureOMeter(meter: SureOMeter): string {
     meter.intentCapApplied
       ? `- Intent verification: ${meter.intentCapReason}; score capped at 70.`
       : "- Intent verification: stated goal verified.",
+    ...(meter.reviewerDirectedText
+      ? ["- PR text appears to address the reviewer."]
+      : []),
+    ...(!meter.authorTrusted
+      ? ["- Author association requires human review."]
+      : []),
     ...(meter.humanReviewReasons.length
       ? [`- Human review reason(s): ${meter.humanReviewReasons.join(" ")}`]
       : ["- No human review trigger was detected."]),
