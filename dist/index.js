@@ -38398,6 +38398,35 @@ function wrappy (fn, cb) {
 
 /***/ }),
 
+/***/ 7242:
+/***/ ((__unused_webpack_module, exports) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.SENSITIVE_PATH_PATTERNS = exports.LARGE_CHANGE_LINE_THRESHOLD = exports.SMALL_CHANGE_FILE_THRESHOLD = exports.SMALL_CHANGE_LINE_THRESHOLD = exports.SURE_O_METER_THRESHOLD = exports.GITHUB_ACTIONS_BOT_LOGIN = exports.LEGACY_NITPICK_BOT_LOGIN = exports.NITPICK_BOT_LOGIN = exports.NITPICK_CHECK_NAME = void 0;
+exports.NITPICK_CHECK_NAME = "Nitpick / review";
+exports.NITPICK_BOT_LOGIN = "nitpick-ai";
+exports.LEGACY_NITPICK_BOT_LOGIN = "Nitpick-Bot";
+exports.GITHUB_ACTIONS_BOT_LOGIN = "github-actions[bot]";
+exports.SURE_O_METER_THRESHOLD = 80;
+exports.SMALL_CHANGE_LINE_THRESHOLD = 100;
+exports.SMALL_CHANGE_FILE_THRESHOLD = 5;
+exports.LARGE_CHANGE_LINE_THRESHOLD = 400;
+exports.SENSITIVE_PATH_PATTERNS = [
+    /^\.github\/workflows\//i,
+    /^action\.yml$/i,
+    /(^|\/)[^/]*(auth|permission|secret|token)[^/]*(\/|$)/i,
+    /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml)$/i,
+    /(^|\/)Dockerfile(?:\.[^/]*)?$/i,
+    /(^|\/)(?:migrations?|db\/migrate)(\/|$)/i,
+    /^src\/(index|scoring|constants)\.ts$/i,
+    /(^|\/)[^/]*(review|approval)[^/]*(\/|$)/i,
+];
+
+
+/***/ }),
+
 /***/ 9407:
 /***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
 
@@ -38441,14 +38470,14 @@ const core = __importStar(__nccwpck_require__(7484));
 const github = __importStar(__nccwpck_require__(3228));
 const auth_app_1 = __nccwpck_require__(8594);
 const node_child_process_1 = __nccwpck_require__(1421);
+const constants_1 = __nccwpck_require__(7242);
+const scoring_1 = __nccwpck_require__(5034);
 const MAX_DIFF_CHARS = 60_000;
 const AI_TIMEOUT_MS = 120_000;
 const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const COMMENT_MARKER = "<!-- nitpick-review -->";
 const APPROVAL_MARKER = "<!-- nitpick-approval -->";
-const NITPICK_CHECK_NAME = "Nitpick";
-const NITPICK_BOT_LOGIN = "Nitpick-Bot";
 const SYSTEM_PROMPT = `You are Nitpick, a senior engineer reviewing a code diff.
 Report ONLY real problems: bugs, logic errors, security vulnerabilities, data loss,
 race conditions, unhandled errors that will crash, and leaked secrets.
@@ -38478,6 +38507,15 @@ Respond with JSON only, in this exact shape:
    "title": "short title", "explanation": "why it is a problem",
    "suggestion": "how to fix it (optional)"}
 ]}. Use a non-null intent assessment whenever pull request context is provided.`;
+const ACTION_SCORING_PROMPT = `
+For GitHub Action reviews, also estimate the change risk as "low", "medium", or "high"
+and explain it in one short line. Give a 0-100 confidence that the change is correct
+and matches the stated goal. Confidence is only a weak signal; be calibrated and do not
+inflate it. Include these additional JSON fields: "risk", "riskReason", and
+"modelConfidence".`;
+function isRecord(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 function extractJson(raw) {
     let text = raw.trim();
     // Strip a fenced block wherever it sits, not only at the very start: models
@@ -38491,7 +38529,7 @@ function extractJson(raw) {
         text = text.slice(first, last + 1);
     return text.trim();
 }
-function parseResult(raw, requireIntent) {
+function parseResult(raw, requireIntent, requireScoring) {
     const cleaned = extractJson(raw);
     const snippet = raw.trim().replace(/\s+/g, " ").slice(0, 200);
     const fallback = {
@@ -38505,39 +38543,70 @@ function parseResult(raw, requireIntent) {
     catch {
         return { parsed: false, result: fallback };
     }
-    if (!data || typeof data !== "object" || Array.isArray(data)) {
+    if (!isRecord(data)) {
         return { parsed: false, result: fallback };
     }
     const rawFindings = Array.isArray(data.findings) ? data.findings : [];
-    const findings = rawFindings.filter((f) => f &&
-        typeof f.file === "string" &&
-        Number.isInteger(f.line) &&
-        f.line > 0 &&
-        ["critical", "high", "medium"].includes(f.severity) &&
-        typeof f.title === "string" &&
-        typeof f.explanation === "string");
+    const findings = [];
+    for (const rawFinding of rawFindings) {
+        if (isRecord(rawFinding) &&
+            typeof rawFinding.file === "string" &&
+            typeof rawFinding.line === "number" &&
+            Number.isInteger(rawFinding.line) &&
+            rawFinding.line > 0 &&
+            ["critical", "high", "medium"].includes(String(rawFinding.severity)) &&
+            typeof rawFinding.title === "string" &&
+            typeof rawFinding.explanation === "string") {
+            findings.push({
+                file: rawFinding.file,
+                line: rawFinding.line,
+                severity: rawFinding.severity,
+                title: rawFinding.title,
+                explanation: rawFinding.explanation,
+                ...(typeof rawFinding.suggestion === "string"
+                    ? { suggestion: rawFinding.suggestion }
+                    : {}),
+            });
+        }
+    }
     // A finding we cannot place on a line is still a finding. Dropping it and
     // reporting zero would let a malformed response look like a clean PR.
     const dropped = rawFindings.length - findings.length;
     const rawIntent = data.intent;
-    const validIntent = rawIntent &&
-        typeof rawIntent === "object" &&
-        !Array.isArray(rawIntent) &&
-        ["addressed", "unaddressed", "unclear"].includes(rawIntent.status) &&
-        typeof rawIntent.explanation === "string";
-    const intent = validIntent
-        ? { status: rawIntent.status, explanation: rawIntent.explanation }
-        : undefined;
+    let parsedIntent;
+    if (isRecord(rawIntent) &&
+        ["addressed", "unaddressed", "unclear"].includes(String(rawIntent.status)) &&
+        typeof rawIntent.explanation === "string") {
+        parsedIntent = {
+            status: rawIntent.status,
+            explanation: rawIntent.explanation,
+        };
+    }
+    const validIntent = Boolean(parsedIntent);
+    const riskValid = ["low", "medium", "high"].includes(String(data.risk));
+    const confidenceValid = typeof data.modelConfidence === "number" &&
+        Number.isInteger(data.modelConfidence) &&
+        data.modelConfidence >= 0 &&
+        data.modelConfidence <= 100;
+    const scoringValid = riskValid && typeof data.riskReason === "string" && Boolean(data.riskReason.trim()) &&
+        confidenceValid;
     return {
-        parsed: dropped === 0 && (!requireIntent || Boolean(validIntent)),
+        parsed: dropped === 0 &&
+            (!requireIntent || Boolean(validIntent)) &&
+            (!requireScoring || scoringValid),
         result: {
             summary: String(data.summary ?? ""),
             findings,
-            intent,
+            intent: parsedIntent,
+            ...(riskValid ? { risk: data.risk } : {}),
+            ...(typeof data.riskReason === "string"
+                ? { riskReason: data.riskReason.replace(/\s+/g, " ").trim() }
+                : {}),
+            ...(confidenceValid ? { modelConfidence: data.modelConfidence } : {}),
         },
     };
 }
-async function reviewDiff(diff, baseURL, apiKey, model, intentContext) {
+async function reviewDiff(diff, baseURL, apiKey, model, intentContext, requireScoring = false) {
     const truncated = diff.length > MAX_DIFF_CHARS;
     const body = truncated ? diff.slice(0, MAX_DIFF_CHARS) : diff;
     const contextBlock = intentContext
@@ -38574,7 +38643,10 @@ async function reviewDiff(diff, baseURL, apiKey, model, intentContext) {
                 temperature: 0.1,
                 response_format: { type: "json_object" },
                 messages: [
-                    { role: "system", content: SYSTEM_PROMPT },
+                    {
+                        role: "system",
+                        content: SYSTEM_PROMPT + (requireScoring ? ACTION_SCORING_PROMPT : ""),
+                    },
                     { role: "user", content: userContent },
                 ],
             }),
@@ -38598,11 +38670,14 @@ async function reviewDiff(diff, baseURL, apiKey, model, intentContext) {
         throw new Error(`The model endpoint returned non-JSON (${res.headers.get("content-type") ?? "no content type"}) from ${url}. ` +
             `That usually means the base URL is wrong or the service has been retired. Response: ${raw.slice(0, 200)}`);
     }
-    const content = payload?.choices?.[0]?.message?.content;
+    const choices = isRecord(payload) && Array.isArray(payload.choices) ? payload.choices : [];
+    const firstChoice = choices[0];
+    const message = isRecord(firstChoice) ? firstChoice.message : undefined;
+    const content = isRecord(message) ? message.content : undefined;
     if (typeof content !== "string" || !content.trim()) {
         throw new Error(`The model returned no choices from ${url}. Response: ${raw.slice(0, 300)}`);
     }
-    const { parsed, result } = parseResult(content, Boolean(intentContext));
+    const { parsed, result } = parseResult(content, Boolean(intentContext), requireScoring);
     return { result, parsed, truncated };
 }
 function formatFinding(f) {
@@ -38612,8 +38687,24 @@ function formatFinding(f) {
         body += `\n\n**Suggested fix:** ${f.suggestion}`;
     return body;
 }
-function buildComment(outcome) {
+function formatSureOMeter(meter) {
+    const filled = Math.floor(meter.score / 20);
+    const bar = `${"🟩".repeat(filled)}${"⬜".repeat(5 - filled)}`;
+    const humanReview = meter.humanReviewNeeded ? "needed" : "not needed";
+    return [
+        `Sure-o-meter: ${bar} ${meter.score}/100`,
+        `Risk: ${meter.risk} | Size: ${meter.size} (${meter.linesChanged} lines, ${meter.filesChanged} files) | Human review: ${humanReview}`,
+        `- Risk: ${meter.risk} — ${meter.riskReason}`,
+        `- Size: ${meter.size} — ${meter.linesChanged} lines across ${meter.filesChanged} file(s).`,
+        `- Model confidence: ${meter.modelConfidence}/100; the final score cannot exceed this signal.`,
+        ...(meter.humanReviewReasons.length
+            ? [`- Human review reason(s): ${meter.humanReviewReasons.join(" ")}`]
+            : ["- No human review trigger was detected."]),
+    ].join("\n");
+}
+function buildComment(outcome, meter) {
     const { result, parsed, truncated } = outcome;
+    const meterPrefix = meter ? `${formatSureOMeter(meter)}\n\n` : "";
     const notes = [];
     if (!parsed) {
         notes.push("Nitpick could not parse the model's response, so this run is not a review and nothing was approved.");
@@ -38635,14 +38726,14 @@ function buildComment(outcome) {
         const codeReview = result.intent?.status === "unaddressed" || result.intent?.status === "unclear"
             ? "No code-level issues found."
             : "No real issues found.";
-        return `${COMMENT_MARKER}\n### ${heading}\n\n${codeReview} ${result.summary}${intentBlock}${noteBlock}`;
+        return `${meterPrefix}${COMMENT_MARKER}\n### ${heading}\n\n${codeReview} ${result.summary}${intentBlock}${noteBlock}`;
     }
     const order = ["critical", "high", "medium"];
     const sorted = [...result.findings].sort((a, b) => order.indexOf(a.severity) - order.indexOf(b.severity));
     const list = sorted
         .map((f) => `#### \`${f.file}:${f.line}\`\n\n${formatFinding(f)}`)
         .join("\n\n---\n\n");
-    return (`${COMMENT_MARKER}\n### ${heading}\n\n${result.summary}${intentBlock}\n\n` +
+    return (`${meterPrefix}${COMMENT_MARKER}\n### ${heading}\n\n${result.summary}${intentBlock}\n\n` +
         `**${result.findings.length} issue(s) found.**${noteBlock}\n\n${list}`);
 }
 // ---------- GitHub Action mode ----------
@@ -38674,15 +38765,112 @@ async function getToken(token, appId, privateKey, owner, repo) {
     const inst = await auth({ type: "installation", installationId: installation.id });
     return inst.token;
 }
+function isAuthFailure(error) {
+    return (isRecord(error) &&
+        typeof error.status === "number" &&
+        (error.status === 401 || error.status === 403));
+}
+function parseReviewerInput(input) {
+    return input
+        .split(",")
+        .map((value) => value.trim().replace(/^@/, ""))
+        .filter(Boolean)
+        .map((login) => {
+        if (login.includes("/"))
+            return { kind: "team", login: login.split("/").pop() ?? login };
+        return { kind: "user", login };
+    });
+}
+function codeOwnersPatternMatches(pattern, filePath) {
+    const normalised = pattern.replace(/\\/g, "/").replace(/^\/|\/$/g, "");
+    const hasSlash = normalised.includes("/");
+    let source = "";
+    for (let index = 0; index < normalised.length; index += 1) {
+        const character = normalised[index];
+        if (character === "*" && normalised[index + 1] === "*") {
+            index += 1;
+            if (normalised[index + 1] === "/") {
+                index += 1;
+                source += "(?:.*/)?";
+            }
+            else {
+                source += ".*";
+            }
+        }
+        else if (character === "*") {
+            source += "[^/]*";
+        }
+        else if (character === "?") {
+            source += "[^/]";
+        }
+        else {
+            source += character.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        }
+    }
+    return new RegExp(`${hasSlash ? "^" : "(?:^|.*/)"}${source}(?:/.*)?$`).test(filePath.replace(/\\/g, "/"));
+}
+async function getCodeOwnerTargets(octokit, owner, repo, changedPaths) {
+    for (const path of [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"]) {
+        let text;
+        try {
+            const { data } = await octokit.rest.repos.getContent({ owner, repo, path });
+            if (Array.isArray(data) || !("content" in data) || typeof data.content !== "string") {
+                continue;
+            }
+            text = Buffer.from(data.content, "base64").toString("utf8");
+        }
+        catch (error) {
+            if (isRecord(error) && error.status === 404)
+                continue;
+            core.warning(`Could not read ${path} for CODEOWNERS: ${errorMessage(error)}`);
+            continue;
+        }
+        const rules = text.split(/\r?\n/).flatMap((line) => {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith("#"))
+                return [];
+            const [pattern, ...owners] = trimmed.split(/\s+/);
+            return owners.length
+                ? [{ pattern, owners: owners.filter((entry) => entry.startsWith("@")) }]
+                : [];
+        });
+        const matched = new Set();
+        for (const changedPath of changedPaths) {
+            let ownersForFile = [];
+            for (const rule of rules) {
+                if (codeOwnersPatternMatches(rule.pattern, changedPath)) {
+                    ownersForFile = rule.owners;
+                }
+            }
+            ownersForFile.forEach((entry) => matched.add(entry));
+        }
+        return [...matched].map((entry) => {
+            const login = entry.replace(/^@/, "");
+            return login.includes("/")
+                ? { kind: "team", login: login.split("/").pop() ?? login }
+                : { kind: "user", login };
+        });
+    }
+    return [];
+}
+function errorMessage(error) {
+    return error instanceof Error ? error.message : "unknown error";
+}
 async function runAction() {
     const githubToken = core.getInput("github-token");
+    const reviewToken = core.getInput("review-token");
     const appId = core.getInput("app-id");
     const privateKey = core.getInput("private-key");
+    const humanReviewersInput = core.getInput("human-reviewers");
     const baseURL = core.getInput("ai-base-url") || DEFAULT_BASE_URL;
     const apiKey = core.getInput("ai-api-key") || process.env.AI_API_KEY || "";
     const model = core.getInput("model") || DEFAULT_MODEL;
+    if (reviewToken)
+        core.setSecret(reviewToken);
+    if (privateKey)
+        core.setSecret(privateKey);
     const { owner, repo } = github.context.repo;
-    const lookupOctokit = github.getOctokit(githubToken);
+    const readOctokit = github.getOctokit(githubToken);
     let pr;
     const pullRequestEvent = github.context.payload.pull_request;
     if (pullRequestEvent) {
@@ -38700,7 +38888,7 @@ async function runAction() {
             core.info("workflow_run did not include a head SHA; nothing to review.");
             return;
         }
-        const { data: associatedPullRequests } = await lookupOctokit.rest.repos.listPullRequestsAssociatedWithCommit({
+        const { data: associatedPullRequests } = await readOctokit.rest.repos.listPullRequestsAssociatedWithCommit({
             owner,
             repo,
             commit_sha: headSha,
@@ -38723,13 +38911,52 @@ async function runAction() {
         core.setFailed("Nitpick only runs on pull_request_target or workflow_run events.");
         return;
     }
-    const postToken = await getToken(githubToken, appId, privateKey, owner, repo);
-    const octokit = github.getOctokit(postToken);
     if (!apiKey) {
         core.setFailed("Nitpick needs an AI provider key. Set the ai-api-key input to a secret, for example GEMINI_API_KEY or GROQ_API_KEY, and point ai-base-url at that provider's OpenAI-compatible endpoint.");
         return;
     }
-    const linkedIssueData = await octokit.graphql(`query($owner: String!, $repo: String!, $number: Int!) {
+    let writeOctokit = readOctokit;
+    let postingLogin = constants_1.GITHUB_ACTIONS_BOT_LOGIN;
+    let commentOnly = false;
+    if (reviewToken) {
+        writeOctokit = github.getOctokit(reviewToken);
+        try {
+            const { data: authenticatedUser } = await writeOctokit.rest.users.getAuthenticated();
+            postingLogin = authenticatedUser.login;
+        }
+        catch (error) {
+            if (!isAuthFailure(error))
+                throw error;
+            core.warning("NITPICK_REVIEW_TOKEN was rejected (401/403); falling back to GITHUB_TOKEN. Reviews will be COMMENT only.");
+            writeOctokit = readOctokit;
+            commentOnly = true;
+        }
+    }
+    else if (appId && privateKey) {
+        const appToken = await getToken(githubToken, appId, privateKey, owner, repo);
+        writeOctokit = github.getOctokit(appToken);
+        postingLogin = constants_1.NITPICK_BOT_LOGIN;
+    }
+    else {
+        core.warning("NITPICK_REVIEW_TOKEN is not configured; falling back to GITHUB_TOKEN. Reviews will be COMMENT only.");
+        writeOctokit = readOctokit;
+        commentOnly = true;
+    }
+    const withWriteFallback = async (operation) => {
+        try {
+            return await operation(writeOctokit);
+        }
+        catch (error) {
+            if (writeOctokit === readOctokit || !isAuthFailure(error))
+                throw error;
+            core.warning("The configured review credential was rejected for a write (401/403); falling back to GITHUB_TOKEN. Reviews will be COMMENT only.");
+            writeOctokit = readOctokit;
+            postingLogin = constants_1.GITHUB_ACTIONS_BOT_LOGIN;
+            commentOnly = true;
+            return operation(writeOctokit);
+        }
+    };
+    const linkedIssueData = await readOctokit.graphql(`query($owner: String!, $repo: String!, $number: Int!) {
       repository(owner: $owner, name: $repo) {
         pullRequest(number: $number) {
           closingIssuesReferences(first: 100) {
@@ -38755,7 +38982,10 @@ async function runAction() {
             source: "pull request",
             items: [{ title: pr.title, body: pr.body ?? "", url: pr.html_url }],
         };
-    const { data } = await octokit.rest.pulls.get({
+    const statedGoal = linkedIssues.length > 0
+        ? linkedIssues.some((issue) => Boolean(issue.title.trim() || issue.body?.trim()))
+        : Boolean(pr.body.trim());
+    const { data } = await readOctokit.rest.pulls.get({
         owner,
         repo,
         pull_number: pr.number,
@@ -38766,29 +38996,121 @@ async function runAction() {
         core.info("Empty diff, nothing to review.");
         return;
     }
-    const outcome = await reviewDiff(diff, baseURL, apiKey, model, intentContext);
+    const outcome = await reviewDiff(diff, baseURL, apiKey, model, intentContext, true);
     const { result, parsed, truncated } = outcome;
     const complete = parsed && !truncated;
-    const { data: checkRuns } = await octokit.rest.checks.listForRef({
-        owner,
-        repo,
-        ref: pr.head.sha,
-        per_page: 100,
+    const [checkRunsResponse, changedFiles, existingReviews, pullDetails] = await Promise.all([
+        readOctokit.rest.checks.listForRef({
+            owner,
+            repo,
+            ref: pr.head.sha,
+            per_page: 100,
+        }),
+        readOctokit.paginate(readOctokit.rest.pulls.listFiles, {
+            owner,
+            repo,
+            pull_number: pr.number,
+            per_page: 100,
+        }),
+        readOctokit.paginate(readOctokit.rest.pulls.listReviews, {
+            owner,
+            repo,
+            pull_number: pr.number,
+            per_page: 100,
+        }),
+        readOctokit.rest.pulls.get({
+            owner,
+            repo,
+            pull_number: pr.number,
+        }),
+    ]);
+    const { data: checkRuns } = checkRunsResponse;
+    const { data: prDetails } = pullDetails;
+    const filesChanged = changedFiles.map((file) => file.filename);
+    const additions = changedFiles.reduce((sum, file) => sum + file.additions, 0);
+    const deletions = changedFiles.reduce((sum, file) => sum + file.deletions, 0);
+    const intentVerified = statedGoal && result.intent?.status === "addressed";
+    const meter = (0, scoring_1.calculateSureOMeter)({
+        risk: result.risk ?? "high",
+        riskReason: result.riskReason ?? "The model did not return valid risk data.",
+        modelConfidence: result.modelConfidence ?? 0,
+        additions,
+        deletions,
+        filesChanged: changedFiles.length,
+        changedPaths: filesChanged,
+        statedGoalPresent: statedGoal,
+        intentVerified,
+        findingsCount: result.findings.length,
     });
-    const otherCheckRuns = checkRuns.check_runs.filter((checkRun) => checkRun.name !== NITPICK_CHECK_NAME);
+    const otherCheckRuns = checkRuns.check_runs.filter((checkRun) => checkRun.name !== constants_1.NITPICK_CHECK_NAME);
     const failedChecks = otherCheckRuns.filter((checkRun) => checkRun.status === "completed" &&
-        !["success", "neutral", "skipped"].includes(checkRun.conclusion ?? ""));
-    const pendingChecks = otherCheckRuns.filter((checkRun) => checkRun.status !== "completed");
+        ["failure", "cancelled", "timed_out", "action_required"].includes(checkRun.conclusion ?? ""));
+    const passingChecks = otherCheckRuns.filter((checkRun) => checkRun.status === "completed" &&
+        ["success", "neutral", "skipped"].includes(checkRun.conclusion ?? ""));
+    const pendingChecks = otherCheckRuns.filter((checkRun) => checkRun.status !== "completed" ||
+        (!passingChecks.includes(checkRun) && !failedChecks.includes(checkRun)));
     const ciStatus = failedChecks.length > 0
         ? "failing"
         : pendingChecks.length > 0 || otherCheckRuns.length === 0
             ? "pending"
             : "passed";
     core.info(`Nitpick found ${result.findings.length} issue(s)` +
-        `${truncated ? " (diff truncated)" : ""}${parsed ? "" : " (unparseable response)"}.`);
-    const body = buildComment(outcome);
-    const intentConfirmed = !result.intent || result.intent.status === "addressed";
-    const canApprove = result.findings.length === 0 && complete && intentConfirmed && ciStatus === "passed";
+        `${truncated ? " (diff truncated)" : ""}${parsed ? "" : " (incomplete model response)"}.`);
+    const reviewersFromInput = parseReviewerInput(humanReviewersInput);
+    let reviewerTargets = reviewersFromInput;
+    if (meter.humanReviewNeeded && reviewerTargets.length === 0) {
+        reviewerTargets = await getCodeOwnerTargets(readOctokit, owner, repo, filesChanged);
+        if (reviewerTargets.length === 0)
+            reviewerTargets = [{ kind: "user", login: owner }];
+    }
+    const authorLogin = prDetails.user?.login?.toLowerCase();
+    const reviewedLogins = new Set(existingReviews
+        .filter((review) => review.commit_id === pr.head.sha)
+        .map((review) => review.user?.login?.toLowerCase())
+        .filter((login) => Boolean(login)));
+    const alreadyRequestedUsers = new Set((prDetails.requested_reviewers ?? []).map((reviewer) => reviewer.login.toLowerCase()));
+    const alreadyRequestedTeams = new Set((prDetails.requested_teams ?? []).map((team) => team.slug.toLowerCase()));
+    const eligibleReviewers = reviewerTargets.filter((target) => {
+        const login = target.login.toLowerCase();
+        if (!login ||
+            login === authorLogin ||
+            login === postingLogin.toLowerCase() ||
+            login === constants_1.NITPICK_BOT_LOGIN.toLowerCase() ||
+            login === constants_1.LEGACY_NITPICK_BOT_LOGIN.toLowerCase()) {
+            return false;
+        }
+        if (target.kind === "team")
+            return !alreadyRequestedTeams.has(login);
+        return !reviewedLogins.has(login) && !alreadyRequestedUsers.has(login);
+    });
+    let reviewerRequestNote = "";
+    if (meter.humanReviewNeeded) {
+        const display = eligibleReviewers.map((target) => target.kind === "team" ? `@${owner}/${target.login}` : `@${target.login}`);
+        if (eligibleReviewers.length === 0) {
+            reviewerRequestNote = "No additional eligible reviewers were available to request.";
+        }
+        else {
+            try {
+                await withWriteFallback((client) => client.rest.pulls.requestReviewers({
+                    owner,
+                    repo,
+                    pull_number: pr.number,
+                    reviewers: eligibleReviewers
+                        .filter((target) => target.kind === "user")
+                        .map((target) => target.login),
+                    team_reviewers: eligibleReviewers
+                        .filter((target) => target.kind === "team")
+                        .map((target) => target.login),
+                }));
+                reviewerRequestNote = `Human review requested from ${display.join(", ")}.`;
+            }
+            catch (error) {
+                core.warning(`Could not request human review: ${errorMessage(error)}`);
+                reviewerRequestNote = `Could not request review automatically. Please ask ${display.join(", ")} to review this change.`;
+            }
+        }
+    }
+    const baseComment = buildComment(outcome, meter);
     const ciNote = ciStatus === "failing"
         ? `\n\n**CI is failing.** Failed checks: ${[
             ...new Set(failedChecks.map((checkRun) => checkRun.name)),
@@ -38796,139 +39118,134 @@ async function runAction() {
         : ciStatus === "pending"
             ? "\n\n**Nitpick is waiting on CI.** Checks are still running or no check runs are available yet."
             : "";
-    const commentBody = `${body}${ciNote}`;
+    const humanNote = reviewerRequestNote ? `\n\n**${reviewerRequestNote}**` : "";
+    const fallbackNote = commentOnly
+        ? "\n\n**Approval is disabled:** the review PAT is missing or unavailable; this run used GITHUB_TOKEN and posted a comment-only review."
+        : "";
+    const commentBody = `${baseComment}${humanNote}${ciNote}${fallbackNote}`;
+    const approvalEligible = result.findings.length === 0 &&
+        complete &&
+        intentVerified &&
+        ciStatus === "passed" &&
+        !meter.humanReviewNeeded &&
+        !commentOnly;
     // Create or update the single Nitpick comment.
-    const comments = await octokit.paginate(octokit.rest.issues.listComments, {
+    const comments = await readOctokit.paginate(readOctokit.rest.issues.listComments, {
         owner,
         repo,
         issue_number: pr.number,
         per_page: 100,
     });
-    const existing = comments.find((c) => c.body?.includes(COMMENT_MARKER));
+    const existing = comments.find((comment) => comment.body?.includes(COMMENT_MARKER));
+    const shouldPostComment = !approvalEligible ||
+        result.findings.length > 0 ||
+        !complete ||
+        !intentVerified ||
+        ciStatus !== "passed";
     if (existing) {
-        await octokit.rest.issues.updateComment({
+        await withWriteFallback((client) => client.rest.issues.updateComment({
             owner,
             repo,
             comment_id: existing.id,
             body: commentBody,
-        });
+        }));
     }
-    else if (result.findings.length > 0 ||
-        !complete ||
-        !intentConfirmed ||
-        ciStatus !== "passed") {
-        await octokit.rest.issues.createComment({
+    else if (shouldPostComment) {
+        await withWriteFallback((client) => client.rest.issues.createComment({
             owner,
             repo,
             issue_number: pr.number,
             body: commentBody,
-        });
+        }));
     }
-    // Our earlier approvals on this PR.
-    const reviews = await octokit.paginate(octokit.rest.pulls.listReviews, {
-        owner,
-        repo,
-        pull_number: pr.number,
-        per_page: 100,
-    });
-    const ourApprovals = reviews.filter((r) => r.state === "APPROVED" && r.body?.includes(APPROVAL_MARKER));
-    const latestNitpickReview = reviews
-        .filter((review) => review.commit_id === pr.head.sha &&
-        review.user?.login.toLowerCase() === NITPICK_BOT_LOGIN.toLowerCase())
-        .sort((a, b) => Date.parse(b.submitted_at ?? "1970-01-01T00:00:00Z") -
-        Date.parse(a.submitted_at ?? "1970-01-01T00:00:00Z"))[0];
-    const postReview = async (event, reviewBody) => {
-        const state = event === "APPROVE" ? "APPROVED" : "COMMENTED";
-        if (latestNitpickReview?.state === state) {
-            core.info(`Nitpick already posted a ${event} review for this commit.`);
-            return;
-        }
-        await octokit.rest.pulls.createReview({
-            owner,
-            repo,
-            pull_number: pr.number,
-            commit_id: pr.head.sha,
-            event,
-            body: reviewBody,
-        });
-    };
-    if (result.findings.length > 0) {
-        // Problems found: withdraw any earlier approval and fail the check.
-        for (const r of ourApprovals) {
+    const ourLogins = new Set([postingLogin, constants_1.NITPICK_BOT_LOGIN, constants_1.LEGACY_NITPICK_BOT_LOGIN].map((login) => login.toLowerCase()));
+    const ourApprovals = existingReviews.filter((review) => review.state === "APPROVED" &&
+        Boolean(review.user?.login && ourLogins.has(review.user.login.toLowerCase())));
+    const dismissEarlierApprovals = async (reason) => {
+        for (const review of ourApprovals) {
             try {
-                await octokit.rest.pulls.dismissReview({
+                await withWriteFallback((client) => client.rest.pulls.dismissReview({
                     owner,
                     repo,
                     pull_number: pr.number,
-                    review_id: r.id,
-                    message: "Nitpick found new issues in a later commit.",
-                });
+                    review_id: review.id,
+                    message: reason,
+                }));
             }
-            catch (err) {
-                core.warning(`Could not dismiss earlier approval: ${err.message}`);
+            catch (error) {
+                core.warning(`Could not dismiss earlier approval: ${errorMessage(error)}`);
             }
         }
+    };
+    const postReview = async (event, reviewBody) => {
+        await withWriteFallback(async (client) => {
+            const eventToPost = event === "APPROVE" && commentOnly ? "COMMENT" : event;
+            const bodyToPost = eventToPost === "COMMENT" && event === "APPROVE"
+                ? `${commentBody}\n\n**Approval is disabled:** the review credential was rejected; this is a comment-only review.`
+                : reviewBody;
+            if (event === "APPROVE" && eventToPost === "COMMENT") {
+                await dismissEarlierApprovals("Nitpick could not approve because the review credential was rejected.");
+            }
+            const latestReview = existingReviews
+                .filter((review) => review.commit_id === pr.head.sha &&
+                review.user?.login &&
+                (review.user.login.toLowerCase() === postingLogin.toLowerCase() ||
+                    review.user.login.toLowerCase() === constants_1.LEGACY_NITPICK_BOT_LOGIN.toLowerCase()))
+                .sort((a, b) => Date.parse(b.submitted_at ?? "1970-01-01T00:00:00Z") -
+                Date.parse(a.submitted_at ?? "1970-01-01T00:00:00Z"))[0];
+            const expectedState = eventToPost === "APPROVE" ? "APPROVED" : "COMMENTED";
+            if (latestReview?.state === expectedState) {
+                core.info(`Nitpick already posted a ${eventToPost} review for this commit.`);
+                return;
+            }
+            await client.rest.pulls.createReview({
+                owner,
+                repo,
+                pull_number: pr.number,
+                commit_id: pr.head.sha,
+                event: eventToPost,
+                body: bodyToPost,
+            });
+        });
+    };
+    if (result.findings.length > 0) {
+        await dismissEarlierApprovals("Nitpick found new issues in a later commit.");
         await postReview("COMMENT", commentBody);
         core.setFailed(`Nitpick found ${result.findings.length} issue(s).`);
         return;
     }
-    // Fail closed: an incomplete review is not an approval.
     if (!complete) {
-        for (const r of ourApprovals) {
-            try {
-                await octokit.rest.pulls.dismissReview({
-                    owner,
-                    repo,
-                    pull_number: pr.number,
-                    review_id: r.id,
-                    message: "Nitpick could not complete a review of this commit.",
-                });
-            }
-            catch (err) {
-                core.warning(`Could not dismiss earlier approval: ${err.message}`);
-            }
-        }
+        await dismissEarlierApprovals("Nitpick could not complete a review of this commit.");
         await postReview("COMMENT", commentBody);
         core.setFailed(truncated
             ? "Nitpick did not approve: the diff was truncated, so only part of the change was reviewed."
-            : "Nitpick did not approve: the model's response could not be parsed.");
+            : "Nitpick did not approve: the model's response could not be parsed completely.");
         return;
     }
-    if (result.intent && result.intent.status !== "addressed") {
-        for (const r of ourApprovals) {
-            try {
-                await octokit.rest.pulls.dismissReview({
-                    owner,
-                    repo,
-                    pull_number: pr.number,
-                    review_id: r.id,
-                    message: "Nitpick could not confirm that the intended problem is fixed.",
-                });
-            }
-            catch (err) {
-                core.warning(`Could not dismiss earlier approval: ${err.message}`);
-            }
-        }
+    if (!intentVerified) {
+        await dismissEarlierApprovals("Nitpick could not verify the stated goal for this change.");
         await postReview("COMMENT", commentBody);
-        core.setFailed("Nitpick did not approve: it could not confirm the intended problem is fixed.");
+        core.info("Nitpick did not approve because the stated goal could not be verified.");
         return;
     }
-    if (!canApprove) {
+    if (!approvalEligible || commentOnly) {
+        await dismissEarlierApprovals("Nitpick could not safely approve this commit.");
         await postReview("COMMENT", commentBody);
         if (ciStatus === "failing") {
             core.info(`Nitpick did not approve because CI is failing: ${failedChecks.map((checkRun) => checkRun.name).join(", ")}.`);
         }
-        else {
+        else if (ciStatus === "pending") {
             core.info("Nitpick did not approve because it is waiting on CI.");
+        }
+        else if (meter.humanReviewNeeded) {
+            core.info("Nitpick requested a human review and did not approve.");
+        }
+        else {
+            core.info("Nitpick did not approve because the write credential is comment-only.");
         }
         return;
     }
-    try {
-        await postReview("APPROVE", `${APPROVAL_MARKER}\n✅ Nitpick found no real issues, confirmed the intended problem is addressed, and all checks passed.`);
-    }
-    catch (err) {
-        core.warning(`Could not post approval: ${err.message}`);
-    }
+    await postReview("APPROVE", `${formatSureOMeter(meter)}\n\n${APPROVAL_MARKER}\n✅ Nitpick found no real issues, confirmed the intended problem is addressed, and all checks passed.`);
 }
 // ---------- CLI mode ----------
 function runCli() {
@@ -38999,6 +39316,65 @@ main.catch((err) => {
         console.error(err.message);
     process.exit(1);
 });
+
+
+/***/ }),
+
+/***/ 5034:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.isSensitivePath = isSensitivePath;
+exports.calculateSureOMeter = calculateSureOMeter;
+const constants_1 = __nccwpck_require__(7242);
+function isSensitivePath(path) {
+    const normalised = path.replace(/\\/g, "/");
+    return constants_1.SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test(normalised));
+}
+function calculateSureOMeter(input) {
+    const linesChanged = input.additions + input.deletions;
+    const sensitivePath = input.changedPaths.find(isSensitivePath);
+    const risk = sensitivePath ? "high" : input.risk;
+    const riskReason = sensitivePath
+        ? `Sensitive path changed: ${sensitivePath}.`
+        : input.riskReason;
+    const size = linesChanged < constants_1.SMALL_CHANGE_LINE_THRESHOLD &&
+        input.filesChanged < constants_1.SMALL_CHANGE_FILE_THRESHOLD
+        ? "small"
+        : linesChanged > constants_1.LARGE_CHANGE_LINE_THRESHOLD
+            ? "large"
+            : "medium";
+    const riskPenalty = risk === "high" ? 25 : risk === "medium" ? 10 : 0;
+    const sizePenalty = size === "large" ? 15 : size === "medium" ? 5 : 0;
+    const score = Math.max(0, Math.min(100, input.modelConfidence) - riskPenalty - sizePenalty);
+    const humanReviewReasons = [];
+    if (risk === "high")
+        humanReviewReasons.push(`High risk: ${riskReason}`);
+    if (size === "large")
+        humanReviewReasons.push("The change is large.");
+    if (score < constants_1.SURE_O_METER_THRESHOLD) {
+        humanReviewReasons.push(`Sure-o-meter score is below ${constants_1.SURE_O_METER_THRESHOLD}.`);
+    }
+    if (!input.statedGoalPresent || !input.intentVerified) {
+        humanReviewReasons.push("The change could not be verified against a stated goal.");
+    }
+    if (input.findingsCount > 0) {
+        humanReviewReasons.push(`${input.findingsCount} finding(s) need human review.`);
+    }
+    return {
+        risk,
+        riskReason,
+        size,
+        linesChanged,
+        filesChanged: input.filesChanged,
+        modelConfidence: input.modelConfidence,
+        score,
+        humanReviewNeeded: humanReviewReasons.length > 0,
+        humanReviewReasons,
+    };
+}
 
 
 /***/ }),

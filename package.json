@@ -17,6 +17,7 @@
   },
   "scripts": {
     "build": "ncc build src/index.ts -o dist",
+    "test": "tsc -p tsconfig.test.json && node --test tests/scoring.test.cjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

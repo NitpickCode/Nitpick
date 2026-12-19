@@ -1,0 +1,56 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { calculateSureOMeter } = require("../.test-dist/src/scoring.js");
+
+const base = {
+  risk: "low",
+  riskReason: "No notable risk.",
+  modelConfidence: 96,
+  additions: 20,
+  deletions: 10,
+  filesChanged: 2,
+  changedPaths: ["docs/guide.md", "README.md"],
+  statedGoalPresent: true,
+  intentVerified: true,
+  findingsCount: 0,
+};
+
+test("small safe changes retain high confidence without human review", () => {
+  const result = calculateSureOMeter(base);
+  assert.equal(result.size, "small");
+  assert.equal(result.score, 96);
+  assert.equal(result.humanReviewNeeded, false);
+});
+
+test("large changes need human review and lower the score", () => {
+  const result = calculateSureOMeter({
+    ...base,
+    additions: 250,
+    deletions: 151,
+  });
+  assert.equal(result.size, "large");
+  assert.equal(result.score, 81);
+  assert.equal(result.humanReviewNeeded, true);
+});
+
+test("sensitive paths force high risk", () => {
+  const result = calculateSureOMeter({
+    ...base,
+    changedPaths: [".github/workflows/ci.yml"],
+  });
+  assert.equal(result.risk, "high");
+  assert.equal(result.score, 71);
+  assert.equal(result.humanReviewNeeded, true);
+});
+
+test("missing description or goal verification needs human review", () => {
+  const result = calculateSureOMeter({ ...base, statedGoalPresent: false });
+  assert.equal(result.humanReviewNeeded, true);
+  assert.ok(result.humanReviewReasons.some((reason) => reason.includes("stated goal")));
+});
+
+test("findings need human review", () => {
+  const result = calculateSureOMeter({ ...base, findingsCount: 1 });
+  assert.equal(result.humanReviewNeeded, true);
+  assert.ok(result.humanReviewReasons.some((reason) => reason.includes("finding")));
+});

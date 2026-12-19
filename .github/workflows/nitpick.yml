@@ -1,7 +1,7 @@
 name: Nitpick
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited]
   workflow_run:
     workflows: ["CI"]
     types: [completed]
@@ -14,11 +14,10 @@ permissions:
 
 jobs:
   review:
-    name: Nitpick
+    name: review
     runs-on: ubuntu-latest
     steps:
       - uses: NitpickCode/nitpick@v1
         with:
+          review-token: ${{ secrets.NITPICK_REVIEW_TOKEN }}
           ai-api-key: ${{ secrets.GEMINI_API_KEY }}
-          app-id: ${{ secrets.NITPICK_APP_ID }}
-          private-key: ${{ secrets.NITPICK_PRIVATE_KEY }}
