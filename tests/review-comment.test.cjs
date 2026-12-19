@@ -12,6 +12,8 @@ const meter = {
   score: 92,
   intentCapApplied: false,
   intentCapReason: "",
+  reviewerDirectedText: false,
+  authorTrusted: true,
   humanReviewNeeded: false,
   humanReviewReasons: [],
 };

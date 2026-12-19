@@ -19,6 +19,8 @@ export interface SureOMeterInput {
   changedPaths: string[];
   statedGoalPresent: boolean;
   intentVerified: boolean;
+  reviewerDirectedText: boolean;
+  authorTrusted: boolean;
   findingsCount: number;
 }
 
@@ -32,6 +34,8 @@ export interface SureOMeter {
   score: number;
   intentCapApplied: boolean;
   intentCapReason: string;
+  reviewerDirectedText: boolean;
+  authorTrusted: boolean;
   humanReviewNeeded: boolean;
   humanReviewReasons: string[];
 }
@@ -78,6 +82,12 @@ export function calculateSureOMeter(input: SureOMeterInput): SureOMeter {
       `${intentCapReason[0].toUpperCase()}${intentCapReason.slice(1)}.`
     );
   }
+  if (input.reviewerDirectedText) {
+    humanReviewReasons.push("PR text appears to address the reviewer.");
+  }
+  if (!input.authorTrusted) {
+    humanReviewReasons.push("Author association requires human review.");
+  }
   if (input.findingsCount > 0) {
     humanReviewReasons.push(`${input.findingsCount} finding(s) need human review.`);
   }
@@ -92,6 +102,8 @@ export function calculateSureOMeter(input: SureOMeterInput): SureOMeter {
     score,
     intentCapApplied,
     intentCapReason,
+    reviewerDirectedText: input.reviewerDirectedText,
+    authorTrusted: input.authorTrusted,
     humanReviewNeeded: humanReviewReasons.length > 0,
     humanReviewReasons,
   };
