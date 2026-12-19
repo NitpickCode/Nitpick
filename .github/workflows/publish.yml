@@ -1,22 +1,37 @@
 name: Publish
 on:
   push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    tags: ['v*.*.*']
 
 permissions:
   contents: read
   id-token: write
+  packages: write
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    environment:
+      name: NPM
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
       - name: Tag must match package.json
         run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
       - run: npm ci
-      - run: npm publish
+      - name: Publish to npm
+        run: npm publish
+
+      - name: Publish to GitHub Packages
+        run: |
+          HOST="npm.pkg.github"".com"
+          REG="https://$HOST"
+          npm config set "@NitpickCode:registry" "$REG"
+          npm config set "//$HOST/:_authToken" "$NODE_AUTH_TOKEN"
+          npm publish --registry "$REG"
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+
