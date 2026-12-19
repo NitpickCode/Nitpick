@@ -7,10 +7,10 @@ on:
     types: [completed]
 
 permissions:
-  contents: read
-  issues: read
   pull-requests: write
   checks: read
+  contents: read
+  issues: read
 
 jobs:
   review:
