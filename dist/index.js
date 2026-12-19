@@ -38472,6 +38472,7 @@ const auth_app_1 = __nccwpck_require__(8594);
 const node_child_process_1 = __nccwpck_require__(1421);
 const constants_1 = __nccwpck_require__(7242);
 const scoring_1 = __nccwpck_require__(5034);
+const review_comment_1 = __nccwpck_require__(9271);
 const MAX_DIFF_CHARS = 60_000;
 const AI_TIMEOUT_MS = 120_000;
 const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
@@ -38681,65 +38682,6 @@ async function reviewDiff(diff, baseURL, apiKey, model, intentContext, requireSc
     const { parsed, result } = parseResult(content, Boolean(intentContext), requireScoring);
     return { result, parsed, truncated };
 }
-function formatFinding(f) {
-    const icon = f.severity === "critical" ? "🔴" : f.severity === "high" ? "🟠" : "🟡";
-    let body = `${icon} **${f.title}** (${f.severity})\n\n${f.explanation}`;
-    if (f.suggestion)
-        body += `\n\n**Suggested fix:** ${f.suggestion}`;
-    return body;
-}
-function formatSureOMeter(meter) {
-    const filled = Math.floor(meter.score / 20);
-    const bar = `${"🟩".repeat(filled)}${"⬜".repeat(5 - filled)}`;
-    const humanReview = meter.humanReviewNeeded ? "needed" : "not needed";
-    return [
-        `Sure-o-meter: ${bar} ${meter.score}/100`,
-        `Risk: ${meter.risk} | Size: ${meter.size} (${meter.linesChanged} lines, ${meter.filesChanged} files) | Human review: ${humanReview}`,
-        `- Risk: ${meter.risk} — ${meter.riskReason}`,
-        `- Size: ${meter.size} — ${meter.linesChanged} lines across ${meter.filesChanged} file(s).`,
-        `- Model confidence: ${meter.modelConfidence}/100; the final score cannot exceed this signal.`,
-        ...(meter.intentCapApplied
-            ? [`- Intent verification: ${meter.intentCapReason}; score capped at 70.`]
-            : []),
-        ...(meter.humanReviewReasons.length
-            ? [`- Human review reason(s): ${meter.humanReviewReasons.join(" ")}`]
-            : ["- No human review trigger was detected."]),
-    ].join("\n");
-}
-function buildComment(outcome, meter) {
-    const { result, parsed, truncated } = outcome;
-    const meterPrefix = meter ? `${formatSureOMeter(meter)}\n\n` : "";
-    const notes = [];
-    if (!parsed) {
-        notes.push("Nitpick could not parse the model's response, so this run is not a review and nothing was approved.");
-    }
-    if (truncated) {
-        notes.push(`The diff was larger than ${MAX_DIFF_CHARS.toLocaleString()} characters, so only the first part was reviewed and nothing was approved.`);
-    }
-    const noteBlock = notes.length ? `\n\n> ${notes.join("\n>\n> ")}\n` : "";
-    const heading = notes.length
-        ? "⚠️ Nitpick review incomplete"
-        : result.findings.length === 0 &&
-            (!result.intent || result.intent.status === "addressed")
-            ? "✅ Nitpick review"
-            : "🔍 Nitpick review";
-    const intentBlock = result.intent
-        ? `\n\n**Intended problem: ${result.intent.status}.** ${result.intent.explanation}`
-        : "";
-    if (result.findings.length === 0) {
-        const codeReview = result.intent?.status === "unaddressed" || result.intent?.status === "unclear"
-            ? "No code-level issues found."
-            : "No real issues found.";
-        return `${meterPrefix}${COMMENT_MARKER}\n### ${heading}\n\n${codeReview} ${result.summary}${intentBlock}${noteBlock}`;
-    }
-    const order = ["critical", "high", "medium"];
-    const sorted = [...result.findings].sort((a, b) => order.indexOf(a.severity) - order.indexOf(b.severity));
-    const list = sorted
-        .map((f) => `#### \`${f.file}:${f.line}\`\n\n${formatFinding(f)}`)
-        .join("\n\n---\n\n");
-    return (`${meterPrefix}${COMMENT_MARKER}\n### ${heading}\n\n${result.summary}${intentBlock}\n\n` +
-        `**${result.findings.length} issue(s) found.**${noteBlock}\n\n${list}`);
-}
 // ---------- GitHub Action mode ----------
 function normalisePem(input) {
     let pem = input.trim().replace(/^["']+|["']+$/g, "");
@@ -38784,6 +38726,13 @@ function parseReviewerInput(input) {
             return { kind: "team", login: login.split("/").pop() ?? login };
         return { kind: "user", login };
     });
+}
+function formatFinding(f) {
+    const icon = f.severity === "critical" ? "🔴" : f.severity === "high" ? "🟠" : "🟡";
+    let body = `${icon} **${f.title}** (${f.severity})\n\n${f.explanation}`;
+    if (f.suggestion)
+        body += `\n\n**Suggested fix:** ${f.suggestion}`;
+    return body;
 }
 function codeOwnersPatternMatches(pattern, filePath) {
     const normalised = pattern.replace(/\\/g, "/").replace(/^\/|\/$/g, "");
@@ -39119,7 +39068,6 @@ async function runAction() {
             }
         }
     }
-    const baseComment = buildComment(outcome, meter);
     const ciNote = ciStatus === "failing"
         ? `\n\n**CI is failing.** Failed checks: ${[
             ...new Set(failedChecks.map((checkRun) => checkRun.name)),
@@ -39131,7 +39079,7 @@ async function runAction() {
     const fallbackNote = commentOnly
         ? "\n\n**Approval is disabled:** the review PAT is missing or unavailable; this run used GITHUB_TOKEN and posted a comment-only review."
         : "";
-    const commentBody = `${baseComment}${humanNote}${ciNote}${fallbackNote}`;
+    const commentBody = (0, review_comment_1.buildStatusComment)(outcome, meter, [humanNote, ciNote, fallbackNote].map((note) => note.trim()), MAX_DIFF_CHARS);
     const approvalEligible = result.findings.length === 0 &&
         complete &&
         intentVerified &&
@@ -39203,8 +39151,8 @@ async function runAction() {
                 return;
             }
             const bodyToPost = eventToPost === "APPROVE"
-                ? `${formatSureOMeter(meter)}\n\n${APPROVAL_MARKER}\n✅ Nitpick found no real issues, confirmed the intended problem is addressed, and all checks passed.`
-                : `${formatSureOMeter(meter)}\n\nNitpick verdict: COMMENT. See the sticky status comment for findings, CI status, and reviewer details.`;
+                ? `${(0, review_comment_1.formatSureOMeter)(meter)}\n\n${APPROVAL_MARKER}\n✅ Nitpick found no real issues, confirmed the intended problem is addressed, and all checks passed.`
+                : `${(0, review_comment_1.formatSureOMeter)(meter)}\n\nNitpick verdict: COMMENT. See the sticky status comment for findings, CI status, and reviewer details.`;
             await client.rest.pulls.createReview({
                 owner,
                 repo,
@@ -39323,6 +39271,92 @@ main.catch((err) => {
         console.error(err.message);
     process.exit(1);
 });
+
+
+/***/ }),
+
+/***/ 9271:
+/***/ ((__unused_webpack_module, exports) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.formatSureOMeter = formatSureOMeter;
+exports.buildStatusComment = buildStatusComment;
+const COMMENT_MARKER = "<!-- nitpick-status -->";
+function formatFinding(finding) {
+    const icon = finding.severity === "critical" ? "🔴" : finding.severity === "high" ? "🟠" : "🟡";
+    let body = `${icon} **${finding.title}** (${finding.severity})\n\n${finding.explanation}`;
+    if (finding.suggestion)
+        body += `\n\n**Suggested fix:** ${finding.suggestion}`;
+    return body;
+}
+function formatSureOMeter(meter) {
+    const filled = Math.floor(meter.score / 20);
+    const bar = `${"🟩".repeat(filled)}${"⬜".repeat(5 - filled)}`;
+    const humanReview = meter.humanReviewNeeded ? "needed" : "not needed";
+    const factors = [
+        `- Risk: ${meter.risk} — ${meter.riskReason}`,
+        `- Size: ${meter.size} — ${meter.linesChanged} lines across ${meter.filesChanged} file(s).`,
+        `- Model confidence: ${meter.modelConfidence}/100; the final score cannot exceed this signal.`,
+        meter.intentCapApplied
+            ? `- Intent verification: ${meter.intentCapReason}; score capped at 70.`
+            : "- Intent verification: stated goal verified.",
+        ...(meter.humanReviewReasons.length
+            ? [`- Human review reason(s): ${meter.humanReviewReasons.join(" ")}`]
+            : ["- No human review trigger was detected."]),
+    ];
+    return [
+        `Sure-o-meter: ${bar} ${meter.score}/100`,
+        `Risk: ${meter.risk} | Size: ${meter.size} (${meter.linesChanged} lines, ${meter.filesChanged} files) | Human review: ${humanReview}`,
+        "<details>",
+        "<summary>Why this score?</summary>",
+        "",
+        ...factors,
+        "</details>",
+    ].join("\n");
+}
+function buildStatusComment(outcome, meter, statusNotes, maxDiffChars) {
+    const { result, parsed, truncated } = outcome;
+    const notes = [];
+    if (!parsed) {
+        notes.push("Nitpick could not parse the model's response, so this run is not a review and nothing was approved.");
+    }
+    if (truncated) {
+        notes.push(`The diff was larger than ${maxDiffChars.toLocaleString()} characters, so only the first part was reviewed and nothing was approved.`);
+    }
+    const heading = notes.length
+        ? "⚠️ Nitpick review incomplete"
+        : result.findings.length === 0 &&
+            (!result.intent || result.intent.status === "addressed")
+            ? "✅ Nitpick review"
+            : "🔍 Nitpick review";
+    const intentBlock = result.intent
+        ? `\n\n**Intended problem: ${result.intent.status}.** ${result.intent.explanation}`
+        : "";
+    let reviewText;
+    if (result.findings.length === 0) {
+        const codeReview = result.intent?.status === "unaddressed" || result.intent?.status === "unclear"
+            ? "No code-level issues found."
+            : "No real issues found.";
+        reviewText = `${codeReview} ${result.summary}${intentBlock}`;
+    }
+    else {
+        const order = ["critical", "high", "medium"];
+        const sorted = [...result.findings].sort((a, b) => order.indexOf(a.severity) - order.indexOf(b.severity));
+        const list = sorted
+            .map((finding) => `#### \`${finding.file}:${finding.line}\`\n\n${formatFinding(finding)}`)
+            .join("\n\n---\n\n");
+        reviewText =
+            `${result.summary}${intentBlock}\n\n` +
+                `**${result.findings.length} issue(s) found.**\n\n${list}`;
+    }
+    const noteBlock = notes.length
+        ? `\n\n> ${notes.join("\n>\n> ")}\n`
+        : "";
+    const statusBlock = statusNotes.filter(Boolean).join("\n\n");
+    return `${COMMENT_MARKER}\n### ${heading}\n\n${reviewText}${noteBlock}${statusBlock ? `\n\n${statusBlock}` : ""}\n\n${formatSureOMeter(meter)}`;
+}
 
 
 /***/ }),
