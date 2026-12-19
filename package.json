@@ -1,6 +1,6 @@
 {
   "name": "nitpick-cli",
-  "version": "0.1.4",
+  "version": "0.1.7",
   "description": "Free, open-source AI code and PR reviewer. CLI + GitHub Action. Bugs and security only, no style nitpicks.",
   "license": "MIT",
   "main": "dist/index.js",
