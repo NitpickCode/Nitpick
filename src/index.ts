@@ -8,7 +8,8 @@ import {
   NITPICK_BOT_LOGIN,
   NITPICK_CHECK_NAME,
 } from "./constants";
-import { calculateSureOMeter, type Risk, type SureOMeter } from "./scoring";
+import { calculateSureOMeter, type Risk } from "./scoring";
+import { buildStatusComment, formatSureOMeter } from "./review-comment";
 
 const MAX_DIFF_CHARS = 60_000;
 const AI_TIMEOUT_MS = 120_000;
@@ -292,78 +293,6 @@ async function reviewDiff(
   return { result, parsed, truncated };
 }
 
-function formatFinding(f: Finding): string {
-  const icon = f.severity === "critical" ? "🔴" : f.severity === "high" ? "🟠" : "🟡";
-  let body = `${icon} **${f.title}** (${f.severity})\n\n${f.explanation}`;
-  if (f.suggestion) body += `\n\n**Suggested fix:** ${f.suggestion}`;
-  return body;
-}
-
-function formatSureOMeter(meter: SureOMeter): string {
-  const filled = Math.floor(meter.score / 20);
-  const bar = `${"🟩".repeat(filled)}${"⬜".repeat(5 - filled)}`;
-  const humanReview = meter.humanReviewNeeded ? "needed" : "not needed";
-  return [
-    `Sure-o-meter: ${bar} ${meter.score}/100`,
-    `Risk: ${meter.risk} | Size: ${meter.size} (${meter.linesChanged} lines, ${meter.filesChanged} files) | Human review: ${humanReview}`,
-    `- Risk: ${meter.risk} — ${meter.riskReason}`,
-    `- Size: ${meter.size} — ${meter.linesChanged} lines across ${meter.filesChanged} file(s).`,
-    `- Model confidence: ${meter.modelConfidence}/100; the final score cannot exceed this signal.`,
-    ...(meter.intentCapApplied
-      ? [`- Intent verification: ${meter.intentCapReason}; score capped at 70.`]
-      : []),
-    ...(meter.humanReviewReasons.length
-      ? [`- Human review reason(s): ${meter.humanReviewReasons.join(" ")}`]
-      : ["- No human review trigger was detected."]),
-  ].join("\n");
-}
-
-function buildComment(outcome: ReviewOutcome, meter?: SureOMeter): string {
-  const { result, parsed, truncated } = outcome;
-  const meterPrefix = meter ? `${formatSureOMeter(meter)}\n\n` : "";
-  const notes: string[] = [];
-  if (!parsed) {
-    notes.push(
-      "Nitpick could not parse the model's response, so this run is not a review and nothing was approved."
-    );
-  }
-  if (truncated) {
-    notes.push(
-      `The diff was larger than ${MAX_DIFF_CHARS.toLocaleString()} characters, so only the first part was reviewed and nothing was approved.`
-    );
-  }
-  const noteBlock = notes.length ? `\n\n> ${notes.join("\n>\n> ")}\n` : "";
-  const heading = notes.length
-    ? "⚠️ Nitpick review incomplete"
-    : result.findings.length === 0 &&
-        (!result.intent || result.intent.status === "addressed")
-      ? "✅ Nitpick review"
-      : "🔍 Nitpick review";
-
-  const intentBlock = result.intent
-    ? `\n\n**Intended problem: ${result.intent.status}.** ${result.intent.explanation}`
-    : "";
-  if (result.findings.length === 0) {
-    const codeReview =
-      result.intent?.status === "unaddressed" || result.intent?.status === "unclear"
-        ? "No code-level issues found."
-        : "No real issues found.";
-    return `${meterPrefix}${COMMENT_MARKER}\n### ${heading}\n\n${codeReview} ${result.summary}${intentBlock}${noteBlock}`;
-  }
-
-  const order: Severity[] = ["critical", "high", "medium"];
-  const sorted = [...result.findings].sort(
-    (a, b) => order.indexOf(a.severity) - order.indexOf(b.severity)
-  );
-  const list = sorted
-    .map((f) => `#### \`${f.file}:${f.line}\`\n\n${formatFinding(f)}`)
-    .join("\n\n---\n\n");
-  return (
-    `${meterPrefix}${COMMENT_MARKER}\n### ${heading}\n\n${result.summary}${intentBlock}\n\n` +
-    `**${result.findings.length} issue(s) found.**${noteBlock}\n\n${list}`
-  );
-}
-
 // ---------- GitHub Action mode ----------
 
 function normalisePem(input: string): string {
@@ -426,6 +355,13 @@ function parseReviewerInput(input: string): ReviewerTarget[] {
       if (login.includes("/")) return { kind: "team", login: login.split("/").pop() ?? login };
       return { kind: "user", login };
     });
+}
+
+function formatFinding(f: Finding): string {
+  const icon = f.severity === "critical" ? "🔴" : f.severity === "high" ? "🟠" : "🟡";
+  let body = `${icon} **${f.title}** (${f.severity})\n\n${f.explanation}`;
+  if (f.suggestion) body += `\n\n**Suggested fix:** ${f.suggestion}`;
+  return body;
 }
 
 function codeOwnersPatternMatches(pattern: string, filePath: string): boolean {
@@ -820,7 +756,6 @@ async function runAction() {
     }
   }
 
-  const baseComment = buildComment(outcome, meter);
   const ciNote =
     ciStatus === "failing"
       ? `\n\n**CI is failing.** Failed checks: ${[
@@ -833,7 +768,12 @@ async function runAction() {
   const fallbackNote = commentOnly
     ? "\n\n**Approval is disabled:** the review PAT is missing or unavailable; this run used GITHUB_TOKEN and posted a comment-only review."
     : "";
-  const commentBody = `${baseComment}${humanNote}${ciNote}${fallbackNote}`;
+  const commentBody = buildStatusComment(
+    outcome,
+    meter,
+    [humanNote, ciNote, fallbackNote].map((note) => note.trim()),
+    MAX_DIFF_CHARS
+  );
   const approvalEligible =
     result.findings.length === 0 &&
     complete &&
