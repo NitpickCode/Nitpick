@@ -30,7 +30,7 @@ Use it as a GitHub Action or from the command line.
 name: Nitpick
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, review_requested]
   workflow_run:
     workflows: ["CI"]
     types: [completed]
@@ -131,7 +131,7 @@ reviews of outside contributions fail with "needs an AI provider key". Use
 ```yaml
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, review_requested]
 ```
 
 Keep in mind that GitHub recently makes you create an action policy to allow `pull_request_target` to work. To set this up, go to settings/actions/rules.
