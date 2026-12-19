@@ -21,23 +21,35 @@ Use it as a GitHub Action or from the command line.
 1. Get a free API key from [Google AI Studio](https://aistudio.google.com/) and save it
    as a repository secret named `GEMINI_API_KEY`.
 2. Add `.github/workflows/nitpick.yml`:
+2. Create a bot user account (for example, `nitpick-ai`) and give it Write access to
+   the repository. Create a fine-grained personal access token for that account with
+   **Pull requests: Read and write** and **Contents: Read-only**. Set an expiry, then
+   save it as the organisation or repository secret `NITPICK_REVIEW_TOKEN`.
+3. Add `.github/workflows/nitpick.yml`:
 
 ```yaml
 name: Nitpick
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: read
+  issues: read
   pull-requests: write
+  checks: read
 
 jobs:
   review:
+    name: review
     runs-on: ubuntu-latest
     steps:
       - uses: NitpickCode/nitpick@v1
         with:
+          review-token: ${{ secrets.NITPICK_REVIEW_TOKEN }}
           ai-api-key: ${{ secrets.GEMINI_API_KEY }}
 ```
 
@@ -54,6 +66,40 @@ Without it, the approval step is skipped with a warning.
 To post and approve as your own bot instead, create a GitHub App with
 **Pull requests: Read & write** and **Contents: Read-only**, install it on the repository,
 then add the App ID and private key as secrets.
+4. Open a pull request. Nitpick approves only when checks pass, no issues are found,
+   intent is verified against a stated goal, the sure-o-meter is at least 80, and no
+   human-review trigger applies. Otherwise it posts a COMMENT review with its
+   sure-o-meter and requests a human reviewer. If checks are still running, Nitpick
+   says it is waiting; when the `CI` workflow completes, Nitpick runs again. Failing
+   checks are named in the comment and prevent approval.
+
+The workflow's `GITHUB_TOKEN` reads the PR, linked issues, and check status; it needs
+`contents: read`, `issues: read`, `pull-requests: write`, and `checks: read`.
+The review token is used for all writes so approvals appear from `nitpick-ai`.
+If `NITPICK_REVIEW_TOKEN` is missing, invalid, or expired, Nitpick logs a warning and
+falls back to `GITHUB_TOKEN` for COMMENT reviews only; it will never approve with the
+fallback token.
+
+### Sure-o-meter and human review
+
+Every review starts with a 0-100 score and short explanations for risk, size, and model
+confidence. Risk is `low`, `medium`, or `high`; sensitive paths (including workflows,
+permissions, package manifests, migrations, and Nitpick's review logic) force high
+risk. Small changes are under 100 changed lines and fewer than 5 files; changes over
+400 lines are large, and other changes are medium. Risk and size can lower but never
+raise the model's confidence. Human review is required for high risk, large changes,
+a score below 80, unverified intent or a missing stated goal, or any findings.
+
+Set `human-reviewers` to a comma-separated list of GitHub usernames and/or team slugs.
+When it is empty, Nitpick requests CODEOWNERS for the changed files, falling back to
+the repository owner. It will not request the PR author, `nitpick-ai`, or reviewers
+who already reviewed the head commit or have already been requested.
+
+### Optional: GitHub App credentials (deprecated)
+
+The legacy App path remains available, but a bot account and fine-grained PAT are the
+recommended setup. Install a GitHub App with **Pull requests: Read & write** and
+**Contents: Read-only**, then provide its ID and private key:
 
 ```yaml
       - uses: NitpickCode/nitpick@v1
@@ -63,17 +109,22 @@ then add the App ID and private key as secrets.
           ai-api-key: ${{ secrets.GEMINI_API_KEY }}
 ```
 
-The private key must be the whole `.pem` file, including the `-----BEGIN RSA PRIVATE KEY-----` and `-----END RSA PRIVATE KEY-----` lines. The App's client secret is a different value and will not work.
+The private key must be the whole `.pem` file, including its `BEGIN` and `END` lines.
+The App credentials are optional and deprecated; the App token is used only for review
+writes, while `GITHUB_TOKEN` continues to read check status.
 
 ## What it does
 
 - Posts one comment per pull request listing each issue with a suggested fix, and updates it on every push instead of adding another.
+- Checks whether the change addresses its linked closing issue, or the pull request title and description when no issue is linked; it does not approve if the goal is unaddressed or unclear.
+- Shows a sure-o-meter based on model confidence, risk, and change size on every review.
+- Forces high risk for sensitive paths and requests human review for high risk, large changes, low scores, unverified intent, or findings.
 - Fails the check when it finds anything, medium severity included.
-- Approves when it finds nothing, and dismisses its own earlier approval if a later commit introduces a problem.
+- Approves only when it finds nothing, intent is confirmed against a stated goal, all other checks pass, the score is at least 80, and human review is not needed.
 - Fails closed: an unparseable model reply, a dropped finding, or a diff over 60,000 characters never counts as an approval.
 - Treats the diff as untrusted data. Text inside a pull request that tries to instruct the model is reported as a high severity finding.
 
-The approval is advisory: the bot doesn't count as a reviewer with write access. The check
+The approval is advisory and does not replace any required human approval. The check
 only blocks merging if you make it a required status check.
 
 ## Pull requests from forks
@@ -85,7 +136,7 @@ reviews of outside contributions fail with "needs an AI provider key". Use
 ```yaml
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited]
 ```
 
 Keep in mind that GitHub recently makes you create an action policy to allow `pull_request_target` to work. To set this up, go to settings/actions/rules.
@@ -100,11 +151,13 @@ one human approval in your branch rules, because an approval from the bot is adv
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `github-token` | `${{ github.token }}` | Token used to read the pull request. |
+| `github-token` | `${{ github.token }}` | Token used to read the pull request, linked issues, and check status. |
+| `review-token` | none | Optional write token; recommended fine-grained PAT for the `nitpick-ai` bot. Missing or invalid tokens fall back to COMMENT-only reviews using `GITHUB_TOKEN`. |
+| `human-reviewers` | none | Comma-separated usernames and/or team slugs to request. If empty, Nitpick uses CODEOWNERS for changed files, then the repository owner. |
 | `ai-api-key` | none, required | API key for the AI provider. |
 | `ai-base-url` | `https://generativelanguage.googleapis.com/v1beta/openai` | Any OpenAI-compatible endpoint. |
 | `model` | `gemini-3.5-flash-lite` | Model name for the provider. |
-| `app-id` / `private-key` | none | Optional GitHub App credentials, so reviews post as your bot. |
+| `app-id` / `private-key` | none | Deprecated optional GitHub App credentials for review writes. |
 
 ### Other providers
 
@@ -136,11 +189,11 @@ The CLI exits 1 when it finds an issue, 2 when it cannot complete a review, and 
 | What you see | Cause and fix |
 | --- | --- |
 | `Nitpick needs an AI provider key` | The `ai-api-key` input arrived empty. Check that the secret's name matches the workflow (`secrets.GEMINI_API_KEY`), that an organisation secret is shared with this repository, and re-run the job after adding a secret, since runs only read secrets when they start. Pull requests from forks and from Dependabot get no secrets at all: see [Pull requests from forks](#pull-requests-from-forks), or add the key under **Settings → Secrets and variables → Dependabot**. |
-| `Not Found` from `getRepoInstallation` | You passed `app-id` and `private-key`, but the GitHub App isn't installed on this repository. Install it and include the repository. If the App belongs to another account, it must be set to public first. |
-| `Resource not accessible by integration` | The workflow is missing `pull-requests: write` under `permissions:`, or your GitHub App lacks **Pull requests: Read & write** and **Issues: Read & write**. After changing App permissions, accept the update on the installation. |
+| `Not Found` from `getRepoInstallation` | You passed deprecated `app-id` and `private-key` inputs, but the GitHub App isn't installed on this repository. Install it and include the repository. |
+| `Resource not accessible by integration` | The workflow is missing `pull-requests: write` or `checks: read`, or the review token lacks **Pull requests: Read and write**. |
 | Private key error | The `private-key` secret must be the whole `.pem` file, including the `BEGIN` and `END` lines. The App's client secret is a different value and will not work. |
-| "Could not post approval" warning | Enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**, or use a GitHub App. |
-| Bot approved, but the pull request still says "Review required" | Working as intended. The bot's approval is advisory and doesn't count as a reviewer with write access. Use a human review, or make the Nitpick check required. |
+| Review-token fallback warning | Check that `NITPICK_REVIEW_TOKEN` is shared with the repository, has not expired, and has **Pull requests: Read and write**. The run continues with comment-only reviews. |
+| Bot approved, but the pull request still says "Review required" | Branch protection may require a separate human approval. Keep the required human review rule or adjust branch protection as needed. |
 | The workflow doesn't run on a pull request | Pull requests with merge conflicts don't trigger `pull_request` workflows: resolve the conflicts first. A pull request that predates the workflow file needs a new push or **Update branch**. For `pull_request_target`, the workflow always comes from your default branch, so edits on the pull request branch have no effect. |
 | Fork contributor's run is waiting | First-time contributors' workflows need a maintainer to click **Approve and run workflows** on the pull request. |
 | `429` or "quota exceeded" from the provider | You hit the provider's rate limit. Free tiers are small. Wait and re-run, switch `model`, or use another provider. |
@@ -162,6 +215,7 @@ Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) fi
 ```bash
 npm install
 npm run typecheck
+npm test
 npm run build   # bundles to dist/, which must be committed for the Action to run
 ```
 

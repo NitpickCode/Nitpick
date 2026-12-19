@@ -6,13 +6,19 @@ branding:
   color: yellow
 inputs:
   github-token:
-    description: Token used to read the PR and post the review.
+    description: Token used to read the PR, linked issues, changed files, and check status.
     default: ${{ github.token }}
+  review-token:
+    description: Optional token used for all review writes; without it, reviews are comment-only.
+    required: false
+  human-reviewers:
+    description: Comma-separated usernames and/or team slugs to request for human review.
+    required: false
   app-id:
-    description: Optional GitHub App ID, so reviews post as Nitpick-Bot.
+    description: Deprecated optional GitHub App ID for review writes.
     required: false
   private-key:
-    description: Optional GitHub App private key (PEM). Store as a secret.
+    description: Deprecated optional GitHub App private key (PEM). Store as a secret.
     required: false
   ai-base-url:
     description: OpenAI-compatible base URL of your AI provider.
