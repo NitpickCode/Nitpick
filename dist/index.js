@@ -38427,6 +38427,28 @@ exports.SENSITIVE_PATH_PATTERNS = [
 
 /***/ }),
 
+/***/ 1467:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.buildGitDiffArgs = buildGitDiffArgs;
+exports.runGitDiff = runGitDiff;
+const node_child_process_1 = __nccwpck_require__(1421);
+function buildGitDiffArgs(base) {
+    return base ? ["diff", `${base}...HEAD`] : ["diff", "HEAD"];
+}
+function runGitDiff(base) {
+    return (0, node_child_process_1.execFileSync)("git", buildGitDiffArgs(base), {
+        encoding: "utf8",
+        maxBuffer: 50 * 1024 * 1024,
+    });
+}
+
+
+/***/ }),
+
 /***/ 9407:
 /***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
 
@@ -38469,7 +38491,7 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 const core = __importStar(__nccwpck_require__(7484));
 const github = __importStar(__nccwpck_require__(3228));
 const auth_app_1 = __nccwpck_require__(8594);
-const node_child_process_1 = __nccwpck_require__(1421);
+const git_diff_1 = __nccwpck_require__(1467);
 const constants_1 = __nccwpck_require__(7242);
 const scoring_1 = __nccwpck_require__(5034);
 const review_comment_1 = __nccwpck_require__(9271);
@@ -39266,10 +39288,9 @@ Exits with code 1 if any issue is found.`);
         return Promise.resolve();
     }
     const base = opt("--base");
-    const cmd = base ? `git diff ${JSON.stringify(base)}...HEAD` : "git diff HEAD";
     let diff = "";
     try {
-        diff = (0, node_child_process_1.execSync)(cmd, { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 });
+        diff = (0, git_diff_1.runGitDiff)(base);
     }
     catch {
         console.error("Could not run git diff. Are you inside a git repository?");

@@ -1,7 +1,7 @@
 import * as core from "@actions/core";
 import * as github from "@actions/github";
 import { createAppAuth } from "@octokit/auth-app";
-import { execSync } from "node:child_process";
+import { runGitDiff } from "./git-diff";
 import {
   GITHUB_ACTIONS_BOT_LOGIN,
   LEGACY_NITPICK_BOT_LOGIN,
@@ -1014,10 +1014,9 @@ Exits with code 1 if any issue is found.`);
   }
 
   const base = opt("--base");
-  const cmd = base ? `git diff ${JSON.stringify(base)}...HEAD` : "git diff HEAD";
   let diff = "";
   try {
-    diff = execSync(cmd, { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 });
+    diff = runGitDiff(base);
   } catch {
     console.error("Could not run git diff. Are you inside a git repository?");
     process.exit(2);
