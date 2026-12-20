@@ -14,6 +14,7 @@
     "src/scoring.ts",
     "src/constants.ts",
     "src/review-comment.ts",
-    "src/reviewer-safety.ts"
+    "src/reviewer-safety.ts",
+    "src/git-diff.ts"
   ]
 }
