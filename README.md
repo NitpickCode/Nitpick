@@ -31,7 +31,7 @@ Use it as a GitHub Action or from the command line.
 name: Nitpick
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, review_requested]
   workflow_run:
     workflows: ["CI"]
     types: [completed]
@@ -80,6 +80,13 @@ If `NITPICK_REVIEW_TOKEN` is missing, invalid, or expired, Nitpick logs a warnin
 falls back to `GITHUB_TOKEN` for COMMENT reviews only; it will never approve with the
 fallback token.
 
+### Deprecated: GitHub Actions bot reviews
+
+The former setup that posted reviews as `GitHub-actions[bot]` using only `GITHUB_TOKEN`
+is deprecated. Without a valid `review-token`, Nitpick now uses `GITHUB_TOKEN` only for
+comment writes and never approves. Configure `NITPICK_REVIEW_TOKEN` for bot-authored
+reviews and approvals.
+
 ### Sure-o-meter and human review
 
 Every review starts with a 0-100 score and short explanations for risk, size, and model
@@ -87,13 +94,22 @@ confidence. Risk is `low`, `medium`, or `high`; sensitive paths (including workf
 permissions, package manifests, migrations, and Nitpick's review logic) force high
 risk. Small changes are under 100 changed lines and fewer than 5 files; changes over
 400 lines are large, and other changes are medium. Risk and size can lower but never
-raise the model's confidence. Human review is required for high risk, large changes,
-a score below 80, unverified intent or a missing stated goal, or any findings.
+raise the model's confidence. If the goal is missing or intent cannot be verified,
+the score is capped at 70 and the meter explains the cap. Human review is required
+for high risk, large changes, a score below 80, unverified intent or a missing stated
+goal, or any findings.
 
 Set `human-reviewers` to a comma-separated list of GitHub usernames and/or team slugs.
 When it is empty, Nitpick requests CODEOWNERS for the changed files, falling back to
-the repository owner. It will not request the PR author, `nitpick-ai`, or reviewers
-who already reviewed the head commit or have already been requested.
+the repository owner only for user-owned repositories. It will not request the PR
+author, repository-owning organisation, `nitpick-ai`, or reviewers who already
+reviewed the head commit or have already been requested. If no eligible reviewer
+remains, it skips the request and identifies the `human-reviewers` input in the status
+comment.
+
+Nitpick maintains one sticky status comment and edits it in place. It posts a review
+only for an initial verdict or when the verdict changes between COMMENT and APPROVE;
+the review body points to the sticky comment instead of duplicating its body.
 
 ### Optional: GitHub App credentials (deprecated)
 
@@ -136,7 +152,7 @@ reviews of outside contributions fail with "needs an AI provider key". Use
 ```yaml
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, review_requested]
 ```
 
 Keep in mind that GitHub recently makes you create an action policy to allow `pull_request_target` to work. To set this up, go to settings/actions/rules.

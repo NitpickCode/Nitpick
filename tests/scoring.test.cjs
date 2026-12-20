@@ -12,6 +12,8 @@ const base = {
   changedPaths: ["docs/guide.md", "README.md"],
   statedGoalPresent: true,
   intentVerified: true,
+  reviewerDirectedText: false,
+  authorTrusted: true,
   findingsCount: 0,
 };
 
@@ -46,11 +48,32 @@ test("sensitive paths force high risk", () => {
 test("missing description or goal verification needs human review", () => {
   const result = calculateSureOMeter({ ...base, statedGoalPresent: false });
   assert.equal(result.humanReviewNeeded, true);
+  assert.equal(result.score, 70);
+  assert.equal(result.intentCapApplied, true);
   assert.ok(result.humanReviewReasons.some((reason) => reason.includes("stated goal")));
+});
+
+test("unverified intent caps the score at 70", () => {
+  const result = calculateSureOMeter({ ...base, intentVerified: false });
+  assert.equal(result.score, 70);
+  assert.equal(result.intentCapApplied, true);
 });
 
 test("findings need human review", () => {
   const result = calculateSureOMeter({ ...base, findingsCount: 1 });
   assert.equal(result.humanReviewNeeded, true);
   assert.ok(result.humanReviewReasons.some((reason) => reason.includes("finding")));
+});
+
+test("reviewer-directed text forces human review", () => {
+  const result = calculateSureOMeter({ ...base, reviewerDirectedText: true });
+  assert.equal(result.humanReviewNeeded, true);
+  assert.equal(result.reviewerDirectedText, true);
+  assert.ok(result.humanReviewReasons.includes("PR text appears to address the reviewer."));
+});
+
+test("untrusted author association forces human review", () => {
+  const result = calculateSureOMeter({ ...base, authorTrusted: false });
+  assert.equal(result.humanReviewNeeded, true);
+  assert.equal(result.authorTrusted, false);
 });

@@ -19,6 +19,8 @@ export interface SureOMeterInput {
   changedPaths: string[];
   statedGoalPresent: boolean;
   intentVerified: boolean;
+  reviewerDirectedText: boolean;
+  authorTrusted: boolean;
   findingsCount: number;
 }
 
@@ -30,6 +32,10 @@ export interface SureOMeter {
   filesChanged: number;
   modelConfidence: number;
   score: number;
+  intentCapApplied: boolean;
+  intentCapReason: string;
+  reviewerDirectedText: boolean;
+  authorTrusted: boolean;
   humanReviewNeeded: boolean;
   humanReviewReasons: string[];
 }
@@ -55,7 +61,15 @@ export function calculateSureOMeter(input: SureOMeterInput): SureOMeter {
         : "medium";
   const riskPenalty = risk === "high" ? 25 : risk === "medium" ? 10 : 0;
   const sizePenalty = size === "large" ? 15 : size === "medium" ? 5 : 0;
-  const score = Math.max(0, Math.min(100, input.modelConfidence) - riskPenalty - sizePenalty);
+  const scoreBeforeIntentCap = Math.max(
+    0,
+    Math.min(100, input.modelConfidence) - riskPenalty - sizePenalty
+  );
+  const intentCapApplied = !input.statedGoalPresent || !input.intentVerified;
+  const intentCapReason = input.statedGoalPresent
+    ? "the stated goal could not be verified"
+    : "no stated goal was available to verify";
+  const score = intentCapApplied ? Math.min(scoreBeforeIntentCap, 70) : scoreBeforeIntentCap;
   const humanReviewReasons: string[] = [];
 
   if (risk === "high") humanReviewReasons.push(`High risk: ${riskReason}`);
@@ -64,7 +78,15 @@ export function calculateSureOMeter(input: SureOMeterInput): SureOMeter {
     humanReviewReasons.push(`Sure-o-meter score is below ${SURE_O_METER_THRESHOLD}.`);
   }
   if (!input.statedGoalPresent || !input.intentVerified) {
-    humanReviewReasons.push("The change could not be verified against a stated goal.");
+    humanReviewReasons.push(
+      `${intentCapReason[0].toUpperCase()}${intentCapReason.slice(1)}.`
+    );
+  }
+  if (input.reviewerDirectedText) {
+    humanReviewReasons.push("PR text appears to address the reviewer.");
+  }
+  if (!input.authorTrusted) {
+    humanReviewReasons.push("Author association requires human review.");
   }
   if (input.findingsCount > 0) {
     humanReviewReasons.push(`${input.findingsCount} finding(s) need human review.`);
@@ -78,6 +100,10 @@ export function calculateSureOMeter(input: SureOMeterInput): SureOMeter {
     filesChanged: input.filesChanged,
     modelConfidence: input.modelConfidence,
     score,
+    intentCapApplied,
+    intentCapReason,
+    reviewerDirectedText: input.reviewerDirectedText,
+    authorTrusted: input.authorTrusted,
     humanReviewNeeded: humanReviewReasons.length > 0,
     humanReviewReasons,
   };
