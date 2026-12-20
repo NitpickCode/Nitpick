@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { buildStatusComment } = require("../.test-dist/src/review-comment.js");
+const { buildStatusComment } = require("../.test-dist/packages/core/src/review-comment.js");
 
 const meter = {
   risk: "low",

@@ -17,14 +17,16 @@
   },
   "scripts": {
     "build": "ncc build src/index.ts -o dist",
-    "test": "tsc -p tsconfig.test.json && node --test tests/scoring.test.cjs tests/review-comment.test.cjs tests/reviewer-safety.test.cjs tests/git-diff.test.cjs tests/cli.test.cjs",
+    "test": "tsc -p tsconfig.test.json && node --test tests/scoring.test.cjs tests/review-comment.test.cjs tests/reviewer-safety.test.cjs tests/git-diff.test.cjs tests/cli.test.cjs tests/policy.test.cjs tests/check-run.test.cjs tests/commands.test.cjs tests/review.test.cjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@actions/core": "^1.10.1",
     "@actions/github": "^6.0.0",
     "@octokit/auth-app": "^6.1.1",
-    "openai": "^4.67.0"
+    "openai": "^4.67.0",
+    "yaml": "^2.6.1",
+    "zod": "^3.23.8"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",

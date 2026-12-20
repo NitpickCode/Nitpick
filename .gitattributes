@@ -1,4 +1,4 @@
 # The bundled action is generated output. Rendering its full diff freezes
 # browsers (and phones), so git and GitHub treat it as binary.
-dist/** linguist-generated=true -diff
-dist/* linguist-generated=true -diff
+dist/** linguist-generated=true -diff eol=lf
+dist/* linguist-generated=true -diff eol=lf

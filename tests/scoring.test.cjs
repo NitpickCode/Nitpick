@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { calculateSureOMeter } = require("../.test-dist/src/scoring.js");
+const { calculateSureOMeter } = require("../.test-dist/packages/core/src/scoring.js");
 
 const base = {
   risk: "low",
