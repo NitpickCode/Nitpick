@@ -20,6 +20,7 @@ Use it as a GitHub Action or from the command line.
 
 1. Get a free API key from [Google AI Studio](https://aistudio.google.com/) and save it
    as a repository secret named `GEMINI_API_KEY`.
+2. Add `.github/workflows/nitpick.yml`:
 2. Create a bot user account (for example, `nitpick-ai`) and give it Write access to
    the repository. Create a fine-grained personal access token for that account with
    **Pull requests: Read and write** and **Contents: Read-only**. Set an expiry, then
@@ -52,6 +53,19 @@ jobs:
           ai-api-key: ${{ secrets.GEMINI_API_KEY }}
 ```
 
+3. Open a pull request. Nitpick posts one comment with what it found and a suggested
+   fix, and the check fails if it finds anything.
+
+## Posting as your own bot
+
+By default the review is posted with the workflow's `GITHUB_TOKEN`, as `github-actions[bot]`.
+GitHub doesn't let that token approve pull requests unless you turn on
+**Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**.
+Without it, the approval step is skipped with a warning.
+
+To post and approve as your own bot instead, create a GitHub App with
+**Pull requests: Read & write** and **Contents: Read-only**, install it on the repository,
+then add the App ID and private key as secrets.
 4. Open a pull request. Nitpick approves only when checks pass, no issues are found,
    intent is verified against a stated goal, the sure-o-meter is at least 80, and no
    human-review trigger applies. Otherwise it posts a COMMENT review with its
