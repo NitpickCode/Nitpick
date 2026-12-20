@@ -39330,11 +39330,12 @@ Exits with code 1 if any issue is found.`);
 // ---------- entry ----------
 const main = process.env.GITHUB_ACTIONS === "true" ? runAction() : runCli();
 main.catch((err) => {
-    if (process.env.GITHUB_ACTIONS === "true")
+    if (process.env.GITHUB_ACTIONS === "true") {
         core.setFailed(err.message);
-    else
-        console.error(err.message);
-    process.exit(1);
+        process.exit(1);
+    }
+    console.error(err.message);
+    process.exitCode = 2;
 });
 
 
