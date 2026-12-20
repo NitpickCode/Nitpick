@@ -1,7 +1,7 @@
 import * as core from "@actions/core";
 import * as github from "@actions/github";
 import { createAppAuth } from "@octokit/auth-app";
-import { execSync } from "node:child_process";
+import { runGitDiff } from "./git-diff";
 import {
   DEFAULT_BASE_URL,
   DEFAULT_MODEL,
@@ -744,10 +744,9 @@ Exits with code 1 if any issue is found.`);
   }
 
   const base = opt("--base");
-  const cmd = base ? `git diff ${JSON.stringify(base)}...HEAD` : "git diff HEAD";
   let diff = "";
   try {
-    diff = execSync(cmd, { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 });
+    diff = runGitDiff(base);
   } catch {
     console.error("Could not run git diff. Are you inside a git repository?");
     process.exit(2);
@@ -791,7 +790,10 @@ Exits with code 1 if any issue is found.`);
 const main: Promise<void> =
   process.env.GITHUB_ACTIONS === "true" ? runAction() : runCli();
 main.catch((err) => {
-  if (process.env.GITHUB_ACTIONS === "true") core.setFailed(err.message);
-  else console.error(err.message);
-  process.exit(1);
+  if (process.env.GITHUB_ACTIONS === "true") {
+    core.setFailed(err.message);
+    process.exit(1);
+  }
+  console.error(err.message);
+  process.exitCode = 2;
 });

@@ -38669,7 +38669,7 @@ class ModelHttpError extends Error {
     status;
     statusText;
     constructor(status, statusText) {
-        super(`Model endpoint returned ${status} ${statusText}.`);
+        super(`Model call failed with ${status}${statusText ? ` ${statusText}` : ""}.`);
         this.status = status;
         this.statusText = statusText;
     }
@@ -38917,6 +38917,28 @@ function calculateSureOMeter(input) {
 
 /***/ }),
 
+/***/ 1467:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.buildGitDiffArgs = buildGitDiffArgs;
+exports.runGitDiff = runGitDiff;
+const node_child_process_1 = __nccwpck_require__(1421);
+function buildGitDiffArgs(base) {
+    return base ? ["diff", `${base}...HEAD`] : ["diff", "HEAD"];
+}
+function runGitDiff(base) {
+    return (0, node_child_process_1.execFileSync)("git", buildGitDiffArgs(base), {
+        encoding: "utf8",
+        maxBuffer: 50 * 1024 * 1024,
+    });
+}
+
+
+/***/ }),
+
 /***/ 9407:
 /***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
 
@@ -38959,7 +38981,7 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 const core = __importStar(__nccwpck_require__(7484));
 const github = __importStar(__nccwpck_require__(3228));
 const auth_app_1 = __nccwpck_require__(8594);
-const node_child_process_1 = __nccwpck_require__(1421);
+const git_diff_1 = __nccwpck_require__(1467);
 const constants_1 = __nccwpck_require__(3980);
 const review_comment_1 = __nccwpck_require__(6605);
 const scoring_1 = __nccwpck_require__(76);
@@ -39556,10 +39578,9 @@ Exits with code 1 if any issue is found.`);
         return Promise.resolve();
     }
     const base = opt("--base");
-    const cmd = base ? `git diff ${JSON.stringify(base)}...HEAD` : "git diff HEAD";
     let diff = "";
     try {
-        diff = (0, node_child_process_1.execSync)(cmd, { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 });
+        diff = (0, git_diff_1.runGitDiff)(base);
     }
     catch {
         console.error("Could not run git diff. Are you inside a git repository?");
@@ -39599,11 +39620,12 @@ Exits with code 1 if any issue is found.`);
 // ---------- entry ----------
 const main = process.env.GITHUB_ACTIONS === "true" ? runAction() : runCli();
 main.catch((err) => {
-    if (process.env.GITHUB_ACTIONS === "true")
+    if (process.env.GITHUB_ACTIONS === "true") {
         core.setFailed(err.message);
-    else
-        console.error(err.message);
-    process.exit(1);
+        process.exit(1);
+    }
+    console.error(err.message);
+    process.exitCode = 2;
 });
 
 

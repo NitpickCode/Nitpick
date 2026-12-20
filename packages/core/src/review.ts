@@ -219,7 +219,7 @@ class ModelHttpError extends Error {
     readonly status: number,
     readonly statusText: string
   ) {
-    super(`Model endpoint returned ${status} ${statusText}.`);
+    super(`Model call failed with ${status}${statusText ? ` ${statusText}` : ""}.`);
   }
 }
 

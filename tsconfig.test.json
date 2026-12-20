@@ -10,6 +10,8 @@
     "outDir": ".test-dist"
   },
   "include": [
+    "src/index.ts",
+    "src/git-diff.ts",
     "packages/core/src/**/*.ts"
   ]
 }
