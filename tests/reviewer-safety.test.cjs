@@ -5,7 +5,7 @@ const {
   formatAuthorProvidedText,
   isTrustedAuthorAssociation,
   REVIEWER_TEXT_INSTRUCTION,
-} = require("../.test-dist/src/reviewer-safety.js");
+} = require("../.test-dist/packages/core/src/reviewer-safety.js");
 
 test("PR author text is clearly delimited and the model is told not to follow it", () => {
   const context = formatAuthorProvidedText({

@@ -10,9 +10,6 @@
     "outDir": ".test-dist"
   },
   "include": [
-    "src/scoring.ts",
-    "src/constants.ts",
-    "src/review-comment.ts",
-    "src/reviewer-safety.ts"
+    "packages/core/src/**/*.ts"
   ]
 }
