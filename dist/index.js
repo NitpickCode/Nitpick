@@ -39602,19 +39602,20 @@ Exits with code 1 if any issue is found.`);
         if (!parsed) {
             console.error("Could not parse the model's response, so this is not a clean result.");
             process.exitCode = 2;
-            return;
         }
-        if (truncated) {
+        else if (truncated) {
             console.error(`Diff was truncated to ${constants_1.MAX_DIFF_CHARS} characters; later files were not reviewed.`);
         }
         if (result.findings.length === 0) {
-            console.log("No real issues found.");
+            if (parsed)
+                console.log("No real issues found.");
             return;
         }
         for (const f of result.findings) {
             console.log(`${f.file}:${f.line}\n${formatFinding(f)}\n`);
         }
-        process.exitCode = 1;
+        if (parsed)
+            process.exitCode = 1;
     });
 }
 // ---------- entry ----------

@@ -60,4 +60,40 @@ test("CLI distinguishes incomplete reviews from findings and clean reviews", (t)
   const clean = review([]);
   assert.match(clean.stdout, /No real issues found/);
   assert.equal(clean.status, 0);
+
+  const partial = review([
+    {
+      file: "example.js",
+      line: 1,
+      severity: "medium",
+      title: "Wrong total",
+      explanation: "Expected zero.",
+    },
+    {
+      file: "example.js",
+      line: "not-a-number",
+      severity: "high",
+      title: "Bad finding",
+      explanation: "Invalid line.",
+    },
+  ]);
+  assert.match(partial.stdout, /example\.js:1/);
+  assert.match(partial.stdout, /Wrong total/);
+  assert.doesNotMatch(partial.stdout, /Bad finding/);
+  assert.doesNotMatch(partial.stdout, /No real issues found/);
+  assert.match(partial.stderr, /Could not parse the model's response/);
+  assert.equal(partial.status, 2);
+
+  const malformedOnly = review([
+    {
+      file: "example.js",
+      line: 0,
+      severity: "high",
+      title: "Bad finding",
+      explanation: "Invalid line.",
+    },
+  ]);
+  assert.doesNotMatch(malformedOnly.stdout, /No real issues found/);
+  assert.match(malformedOnly.stderr, /Could not parse the model's response/);
+  assert.equal(malformedOnly.status, 2);
 });
