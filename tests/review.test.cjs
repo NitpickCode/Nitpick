@@ -36,6 +36,30 @@ test("review call retries transient provider errors", async () => {
     });
     assert.equal(attempts, 2);
     assert.equal(outcome.parsed, true);
+    assert.equal(outcome.retriesUsed, 1);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("raw model response logging is injected only for unparseable model content", async () => {
+  const originalFetch = global.fetch;
+  const loggedResponses = [];
+  global.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [{ message: { content: "unparseable model response" } }],
+      }),
+      { status: 200 }
+    );
+  try {
+    const outcome = await reviewDiff("diff", {
+      apiKey: "test-key",
+      maxAttempts: 1,
+      onRawModelResponse: (response) => loggedResponses.push(response),
+    });
+    assert.equal(outcome.parsed, false);
+    assert.deepEqual(loggedResponses, ["unparseable model response"]);
   } finally {
     global.fetch = originalFetch;
   }

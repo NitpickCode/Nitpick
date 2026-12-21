@@ -30,16 +30,20 @@ function isBot(user: unknown): boolean {
 
 function repository(payload: JsonRecord): RepositoryId | undefined {
   if (!isRecord(payload.repository)) return undefined;
+  const numericId = positiveInteger(payload.repository.id);
+  if (!numericId) return undefined;
   const fullName = stringValue(payload.repository.full_name);
   if (fullName) {
     const [owner, repo, ...extra] = fullName.split("/");
-    if (owner && repo && extra.length === 0) return { owner, repo };
+    if (owner && repo && extra.length === 0) {
+      return { owner, repo, repositoryId: numericId };
+    }
   }
   const owner = isRecord(payload.repository.owner)
     ? stringValue(payload.repository.owner.login)
     : undefined;
   const repo = stringValue(payload.repository.name);
-  return owner && repo ? { owner, repo } : undefined;
+  return owner && repo ? { owner, repo, repositoryId: numericId } : undefined;
 }
 
 function pullNumber(value: unknown): number | undefined {
@@ -60,6 +64,7 @@ function reviewJob(
     installationId,
     owner: repositoryId.owner,
     repo: repositoryId.repo,
+    repositoryId: repositoryId.repositoryId,
     pullNumber: pullNumberValue,
     trigger,
     ...(actorLogin ? { actorLogin } : {}),

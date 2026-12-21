@@ -7,6 +7,7 @@ import type { ReviewVote } from "../../packages/core/src/policy";
 import type { ServerConfig } from "./config";
 
 export interface RepositoryInfo {
+  id: number;
   defaultBranch: string;
   ownerLogin: string;
   ownerType: "User" | "Organization";
@@ -107,6 +108,7 @@ export class OctokitGitHubApi implements GitHubApi {
   async getRepository(owner: string, repo: string): Promise<RepositoryInfo> {
     const { data } = await this.octokit.rest.repos.get({ owner, repo });
     return {
+      id: data.id,
       defaultBranch: data.default_branch,
       ownerLogin: data.owner.login,
       ownerType: data.owner.type === "Organization" ? "Organization" : "User",

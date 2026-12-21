@@ -1,8 +1,10 @@
 import {
   decideCheckRun,
   getCiStatus,
+  type CheckConclusion,
   type CheckRunDecision,
 } from "../../packages/core/src/check-run";
+import { NITPICK_SERVER_CHECK_NAME } from "../../packages/core/src/constants";
 import {
   parsePolicy,
   loadPolicyFromDefaultBranch,
@@ -32,6 +34,10 @@ import type {
   InstallationJob,
   ReviewJob,
   ServerLogger,
+  ServerErrorName,
+  ServerLogEvent,
+  ServerLogFields,
+  ServerLogOutcome,
 } from "./types";
 import type {
   ChangedFile,
@@ -66,28 +72,55 @@ interface ApprovalContext {
   votes: ReviewVote[];
 }
 
-function log(
+interface WorkerResult {
+  outcome: ServerLogOutcome;
+  checkConclusion?: CheckConclusion;
+  score?: number;
+  risk?: SureOMeter["risk"];
+  retriesUsed: number;
+}
+
+interface FailureTarget {
+  api?: GitHubApi;
+  headSha?: string;
+  checkConclusion?: CheckConclusion;
+  score?: number;
+  risk?: SureOMeter["risk"];
+  retriesUsed: number;
+}
+
+function logWorker(
   logger: ServerLogger,
   level: "info" | "error",
-  event: string,
+  event: ServerLogEvent,
   job: ReviewJob | InstallationJob,
-  outcome: string,
+  outcome: ServerLogOutcome,
   startedAt: number,
-  extra: Record<string, string | number | boolean> = {}
+  details: Omit<
+    ServerLogFields,
+    | "deliveryId"
+    | "installationId"
+    | "repositoryId"
+    | "pullNumber"
+    | "trigger"
+    | "outcome"
+    | "durationMs"
+  > = {}
 ): void {
-  const fields: Record<string, string | number | boolean> = {
+  const fields: ServerLogFields = {
     deliveryId: job.deliveryId,
     installationId: job.installationId,
+    ...(job.kind === "review"
+      ? {
+          repositoryId: job.repositoryId,
+          pullNumber: job.pullNumber,
+          trigger: job.trigger,
+        }
+      : {}),
     outcome,
     durationMs: Date.now() - startedAt,
-    ...extra,
+    ...details,
   };
-  if (job.kind === "review") {
-    fields.owner = job.owner;
-    fields.repo = job.repo;
-    fields.pullNumber = job.pullNumber;
-    fields.trigger = job.trigger;
-  }
   logger[level](event, fields);
 }
 
@@ -136,7 +169,7 @@ async function publish(
   const publishStartedAt = Date.now();
   if (!(await isCurrent(dependencies, job))) return;
   if (dependencies.config.dryRun) {
-    log(
+    logWorker(
       dependencies.logger,
       "info",
       "review_dry_run",
@@ -145,8 +178,6 @@ async function publish(
       publishStartedAt,
       {
         checkConclusion: decision.conclusion,
-        reviewerCount: reviewers.length,
-        commentLength: comment.length,
       }
     );
     return;
@@ -158,14 +189,13 @@ async function publish(
     try {
       await api.requestHumanReviewers(job.owner, job.repo, job.pullNumber, reviewers);
     } catch {
-      log(
+      logWorker(
         dependencies.logger,
         "error",
         "reviewer_request_failed",
         job,
         "manual_request_required",
-        publishStartedAt,
-        { reviewerCount: reviewers.length }
+        publishStartedAt
       );
       publishedComment +=
         "\n\nNitpick could not request the policy-selected reviewers automatically. Please request human review manually.";
@@ -177,12 +207,24 @@ async function publish(
 
 async function loadContext(
   api: GitHubApi,
-  job: ReviewJob
+  job: ReviewJob,
+  failureTarget: FailureTarget
 ): Promise<ReviewContext> {
-  const [repoInfo, pull] = await Promise.all([
+  const pullPromise = api
+    .getPullRequest(job.owner, job.repo, job.pullNumber)
+    .then((pull) => {
+      failureTarget.headSha = pull.headSha;
+      return pull;
+    });
+  const [repoResult, pullResult] = await Promise.allSettled([
     api.getRepository(job.owner, job.repo),
-    api.getPullRequest(job.owner, job.repo, job.pullNumber),
+    pullPromise,
   ]);
+  if (pullResult.status === "fulfilled") failureTarget.headSha = pullResult.value.headSha;
+  if (repoResult.status === "rejected") throw repoResult.reason;
+  if (pullResult.status === "rejected") throw pullResult.reason;
+  const repoInfo = repoResult.value;
+  const pull = pullResult.value;
   const [files, issues, commitMessages, diff] = await Promise.all([
     api.getChangedFiles(job.owner, job.repo, job.pullNumber),
     api.getClosingIssues(job.owner, job.repo, job.pullNumber),
@@ -336,7 +378,7 @@ async function publishSkipped(
   context: ReviewContext,
   policy: PolicyResult,
   reason: string
-): Promise<void> {
+): Promise<CheckConclusion> {
   const notes = [reason];
   addPolicyNote(notes, policy);
   const decision = decisionFor(policy, {
@@ -355,6 +397,7 @@ async function publishSkipped(
     "No review was run for this pull request.",
   ].join("\n");
   await publish(dependencies, api, job, context, decision, comment);
+  return decision.conclusion;
 }
 
 async function publishFailedReview(
@@ -364,7 +407,7 @@ async function publishFailedReview(
   context: ReviewContext,
   policy: PolicyResult,
   message: string
-): Promise<void> {
+): Promise<CheckConclusion> {
   const notes = [message];
   addPolicyNote(notes, policy);
   const decision = decisionFor(policy, {
@@ -387,6 +430,7 @@ async function publishFailedReview(
     "Human review is required; this run did not produce a trustworthy review.",
   ].join("\n");
   await publish(dependencies, api, job, context, failedDecision, comment);
+  return failedDecision.conclusion;
 }
 
 async function runReview(
@@ -394,13 +438,14 @@ async function runReview(
   api: GitHubApi,
   job: ReviewJob,
   context: ReviewContext,
-  policy: PolicyResult
-): Promise<void> {
+  policy: PolicyResult,
+  failureTarget: FailureTarget
+): Promise<WorkerResult> {
   const authorText = makeAuthorText(context);
   const policyNotes: string[] = [];
   addPolicyNote(policyNotes, policy);
   if (context.pull.draft) {
-    await publishSkipped(
+    const checkConclusion = await publishSkipped(
       dependencies,
       api,
       job,
@@ -408,10 +453,11 @@ async function runReview(
       policy,
       "Draft pull request — review skipped."
     );
-    return;
+    failureTarget.checkConclusion = checkConclusion;
+    return { outcome: "skipped_draft", checkConclusion, retriesUsed: 0 };
   }
   if (isUnchangedPullRequest(context)) {
-    await publishSkipped(
+    const checkConclusion = await publishSkipped(
       dependencies,
       api,
       job,
@@ -419,9 +465,12 @@ async function runReview(
       policy,
       "No code changes — review skipped."
     );
-    return;
+    failureTarget.checkConclusion = checkConclusion;
+    return { outcome: "skipped_no_code_changes", checkConclusion, retriesUsed: 0 };
   }
-  if (!(await isCurrent(dependencies, job))) return;
+  if (!(await isCurrent(dependencies, job))) {
+    return { outcome: "skipped_stale", retriesUsed: 0 };
+  }
 
   const bypassCooldown =
     job.trigger === "check_suite" || job.trigger === "pull_request_review";
@@ -434,7 +483,7 @@ async function runReview(
     bypassCooldown,
   });
   if (!rateDecision.allowed) {
-    await publishFailedReview(
+    const checkConclusion = await publishFailedReview(
       dependencies,
       api,
       job,
@@ -442,7 +491,8 @@ async function runReview(
       policy,
       rateDecision.reason ?? "Nitpick is temporarily rate limited."
     );
-    return;
+    failureTarget.checkConclusion = checkConclusion;
+    return { outcome: "skipped_rate_limit", checkConclusion, retriesUsed: 0 };
   }
 
   const [checkRuns, approvalContext] = await Promise.all([
@@ -455,7 +505,9 @@ async function runReview(
       policy.policy["author-counts"]
     ),
   ]);
-  if (!(await isCurrent(dependencies, job))) return;
+  if (!(await isCurrent(dependencies, job))) {
+    return { outcome: "skipped_stale", retriesUsed: 0 };
+  }
   const ciStatus = getCiStatus(checkRuns);
   const runningDecision = decisionFor(policy, {
     ciStatus: "pending",
@@ -478,6 +530,7 @@ async function runReview(
           title: "Nitpick review in progress",
           summary: "Nitpick is reviewing this pull request. The check will complete after review and CI status are known.",
         };
+  failureTarget.checkConclusion = initialDecision.conclusion;
   await publish(dependencies, api, job, context, initialDecision, [
     NITPICK_COMMENT_MARKER,
     "### Nitpick review in progress",
@@ -485,52 +538,48 @@ async function runReview(
     "Nitpick is reviewing the pull request.",
   ].join("\n"));
 
-  let outcome: ReviewOutcome;
-  try {
-    outcome = await reviewDiff(context.diff, {
-      apiKey: dependencies.config.aiApiKey,
-      baseURL: dependencies.config.aiBaseUrl,
-      model: dependencies.config.model,
-      ...(dependencies.config.fallbackModel
-        ? { fallbackModel: dependencies.config.fallbackModel }
-        : {}),
-      ...(dependencies.config.fallbackBaseUrl
-        ? { fallbackBaseURL: dependencies.config.fallbackBaseUrl }
-        : {}),
-      ...(dependencies.config.fallbackApiKey
-        ? { fallbackApiKey: dependencies.config.fallbackApiKey }
-        : {}),
-      maxDiffChars: dependencies.config.maxDiffChars,
-      intentContext:
-        context.issues.length > 0
-          ? { source: "linked issue", items: context.issues }
-          : {
-              source: "pull request",
-              items: [
-                {
-                  title: context.pull.title,
-                  body: context.pull.body,
-                  url: context.pull.url,
-                },
-              ],
-            },
-      requireScoring: true,
-      authorText,
-    });
-  } catch {
-    await publishFailedReview(
-      dependencies,
-      api,
-      job,
-      context,
-      policy,
-      "Nitpick could not complete the model review; human review is required."
-    );
-    return;
+  const outcome: ReviewOutcome = await reviewDiff(context.diff, {
+    apiKey: dependencies.config.aiApiKey,
+    baseURL: dependencies.config.aiBaseUrl,
+    model: dependencies.config.model,
+    ...(dependencies.config.fallbackModel
+      ? { fallbackModel: dependencies.config.fallbackModel }
+      : {}),
+    ...(dependencies.config.fallbackBaseUrl
+      ? { fallbackBaseURL: dependencies.config.fallbackBaseUrl }
+      : {}),
+    ...(dependencies.config.fallbackApiKey
+      ? { fallbackApiKey: dependencies.config.fallbackApiKey }
+      : {}),
+    maxDiffChars: dependencies.config.maxDiffChars,
+    intentContext:
+      context.issues.length > 0
+        ? { source: "linked issue", items: context.issues }
+        : {
+            source: "pull request",
+            items: [
+              {
+                title: context.pull.title,
+                body: context.pull.body,
+                url: context.pull.url,
+              },
+            ],
+          },
+    requireScoring: true,
+    authorText,
+    onRawModelResponse: () => undefined,
+    onRetry: () => {
+      failureTarget.retriesUsed += 1;
+    },
+  });
+  failureTarget.retriesUsed = outcome.retriesUsed;
+  if (!(await isCurrent(dependencies, job))) {
+    return { outcome: "skipped_stale", retriesUsed: failureTarget.retriesUsed };
   }
-  if (!(await isCurrent(dependencies, job))) return;
 
   const meter = createMeter(context, outcome);
+  failureTarget.score = meter.score;
+  failureTarget.risk = meter.risk;
   const intentVerified =
     hasStatedGoal(context) && outcome.result.intent?.status === "addressed";
   const evaluation = evaluatePolicy(policy.policy, {
@@ -551,6 +600,7 @@ async function runReview(
     requiredSeats: evaluation.requiredSeats,
     approvals: approvalContext.count,
   });
+  failureTarget.checkConclusion = finalDecision.conclusion;
   let reviewers: string[] = [];
   let reviewerSelectionFailed = false;
   if (evaluation.requiredSeats > approvalContext.count) {
@@ -601,28 +651,37 @@ async function runReview(
     dependencies.config.maxDiffChars
   );
   await publish(dependencies, api, job, context, finalDecision, comment, reviewers);
+  return {
+    outcome: dependencies.config.dryRun
+      ? "dry_run"
+      : reviewComplete
+        ? "reviewed"
+        : "review_incomplete",
+    checkConclusion: finalDecision.conclusion,
+    score: meter.score,
+    risk: meter.risk,
+    retriesUsed: failureTarget.retriesUsed,
+  };
 }
 
 async function processReviewJob(
   dependencies: ReviewWorkerDependencies,
   job: ReviewJob,
-  startedAt: number
-): Promise<void> {
+  failureTarget: FailureTarget
+): Promise<WorkerResult> {
   if (!(await isCurrent(dependencies, job))) {
-    log(dependencies.logger, "info", "review_worker", job, "superseded", startedAt);
-    return;
+    return { outcome: "skipped_stale", retriesUsed: 0 };
   }
   const api = await dependencies.createGitHubApi(job.installationId);
+  failureTarget.api = api;
   if (job.trigger === "issue_comment") {
     if (!job.actorLogin || !(await api.hasWriteAccess(job.owner, job.repo, job.actorLogin))) {
-      log(dependencies.logger, "info", "review_worker", job, "unauthorized_command", startedAt);
-      return;
+      return { outcome: "skipped_unauthorized", retriesUsed: 0 };
     }
   }
-  const context = await loadContext(api, job);
+  const context = await loadContext(api, job, failureTarget);
   if (context.pull.state !== "open") {
-    log(dependencies.logger, "info", "review_worker", job, "closed_pull_request", startedAt);
-    return;
+    return { outcome: "skipped_closed", retriesUsed: 0 };
   }
   let policy: PolicyResult;
   try {
@@ -640,11 +699,84 @@ async function processReviewJob(
     };
   }
   if (!(await isCurrent(dependencies, job))) {
-    log(dependencies.logger, "info", "review_worker", job, "superseded", startedAt);
+    return { outcome: "skipped_stale", retriesUsed: 0 };
+  }
+  return runReview(dependencies, api, job, context, policy, failureTarget);
+}
+
+function safeErrorDetails(error: unknown): Pick<
+  ServerLogFields,
+  "errorName" | "httpStatus" | "errorCode"
+> {
+  let name: ServerErrorName = "UnknownError";
+  if (error instanceof Error) {
+    switch (error.name) {
+      case "Error":
+      case "TypeError":
+      case "SyntaxError":
+      case "RangeError":
+      case "AbortError":
+        name = error.name;
+        break;
+    }
+  }
+  let httpStatus: number | undefined;
+  if (typeof error === "object" && error !== null) {
+    const record = error as Record<string, unknown>;
+    const status =
+      typeof record.status === "number"
+        ? record.status
+        : record.statusCode;
+    if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) {
+      httpStatus = status;
+    }
+  }
+  return {
+    errorName: name,
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    errorCode: "worker_failed",
+  };
+}
+
+async function publishInternalError(
+  dependencies: ReviewWorkerDependencies,
+  job: ReviewJob,
+  target: FailureTarget
+): Promise<void> {
+  if (dependencies.config.dryRun || !target.api || !target.headSha) return;
+  let current = false;
+  try {
+    current = await dependencies.deliveries.isCurrent(job);
+  } catch {
     return;
   }
-  await runReview(dependencies, api, job, context, policy);
-  log(dependencies.logger, "info", "review_worker", job, "completed", startedAt);
+  if (!current) return;
+  const message = "Nitpick hit an internal error. Re-request a review to retry.";
+  const decision: CheckRunDecision = {
+    name: NITPICK_SERVER_CHECK_NAME,
+    conclusion: "failure",
+    title: "Nitpick encountered an internal error",
+    summary: message,
+    enforcedConclusion: "failure",
+  };
+  target.checkConclusion = "failure";
+  try {
+    await target.api.publishCheck(job.owner, job.repo, target.headSha, decision);
+  } catch {
+    // Best-effort reporting must not replace the sanitized worker error.
+  }
+  try {
+    if (!dependencies.config.dryRun && target.api) {
+      await target.api.upsertStickyComment(
+        job.owner,
+        job.repo,
+        job.pullNumber,
+        `${NITPICK_COMMENT_MARKER}\n### Nitpick review incomplete\n\nNitpick hit an internal error. Re-request a review to retry.`
+      );
+    }
+  } catch {
+    // Best-effort reporting must not replace the sanitized worker error.
+  }
 }
 
 export async function processServerJob(
@@ -652,30 +784,80 @@ export async function processServerJob(
   job: ReviewJob | InstallationJob
 ): Promise<void> {
   const startedAt = Date.now();
-  if (dependencies.config.disabled) {
-    log(dependencies.logger, "info", "review_worker", job, "disabled", startedAt);
-    return;
-  }
-  if (!installationIsAllowed(dependencies.config, job.installationId)) {
-    log(dependencies.logger, "info", "review_worker", job, "installation_not_allowed", startedAt);
-    return;
-  }
+  const target: FailureTarget = { retriesUsed: 0 };
+  logWorker(dependencies.logger, "info", "worker_started", job, "started", startedAt);
   try {
+    if (dependencies.config.disabled) {
+      logWorker(
+        dependencies.logger,
+        "info",
+        "worker_completed",
+        job,
+        "skipped_disabled",
+        startedAt
+      );
+      return;
+    }
+    if (!installationIsAllowed(dependencies.config, job.installationId)) {
+      logWorker(
+        dependencies.logger,
+        "info",
+        "worker_completed",
+        job,
+        "skipped_installation",
+        startedAt
+      );
+      return;
+    }
+    let result: WorkerResult;
     if (job.kind === "installation") {
       await dependencies.deliveries.setInstallationEnabled(
         job.installationId,
         job.action === "created"
       );
-      log(dependencies.logger, "info", "installation_worker", job, job.action, startedAt);
-      return;
+      result = {
+        outcome:
+          job.action === "created" ? "installation_created" : "installation_deleted",
+        retriesUsed: 0,
+      };
+    } else if (!(await dependencies.deliveries.isInstallationEnabled(job.installationId))) {
+      result = { outcome: "skipped_installation", retriesUsed: 0 };
+    } else {
+      result = await processReviewJob(dependencies, job, target);
     }
-    if (!(await dependencies.deliveries.isInstallationEnabled(job.installationId))) {
-      log(dependencies.logger, "info", "review_worker", job, "installation_disabled", startedAt);
-      return;
+    logWorker(
+      dependencies.logger,
+      "info",
+      "worker_completed",
+      job,
+      result.outcome,
+      startedAt,
+      {
+        ...(result.checkConclusion ? { checkConclusion: result.checkConclusion } : {}),
+        ...(result.score !== undefined ? { score: result.score } : {}),
+        ...(result.risk ? { risk: result.risk } : {}),
+        retriesUsed: result.retriesUsed,
+      }
+    );
+  } catch (error) {
+    if (job.kind === "review") {
+      await publishInternalError(dependencies, job, target);
     }
-    await processReviewJob(dependencies, job, startedAt);
-  } catch {
-    log(dependencies.logger, "error", "review_worker", job, "failed", startedAt);
+    logWorker(
+      dependencies.logger,
+      "error",
+      "worker_failed",
+      job,
+      "failed",
+      startedAt,
+      {
+        ...(target.checkConclusion ? { checkConclusion: target.checkConclusion } : {}),
+        ...(target.score !== undefined ? { score: target.score } : {}),
+        ...(target.risk ? { risk: target.risk } : {}),
+        retriesUsed: target.retriesUsed,
+        ...safeErrorDetails(error),
+      }
+    );
     throw new Error("Nitpick review worker failed.");
   }
 }

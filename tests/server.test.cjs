@@ -76,7 +76,7 @@ function webhookPayload(overrides = {}) {
   return {
     action: "opened",
     installation: { id: 7 },
-    repository: { full_name: "owner/repo" },
+    repository: { id: 11, full_name: "owner/repo" },
     pull_request: { number: 42 },
     sender: { login: "contributor", type: "User" },
     ...overrides,
@@ -142,8 +142,12 @@ test("startup configuration reports missing setting names without exposing value
 test("webhook rejects invalid signatures before parsing even when disabled", async () => {
   const payload = webhookPayload();
   const { raw } = signedBody(payload);
+  let storageInitializations = 0;
   const { dependencies, calls } = createWebhookDependencies({
     config: baseConfig({ disabled: true }),
+    initializeStorage: async () => {
+      storageInitializations += 1;
+    },
   });
   const response = await handleWebhook(
     requestFor(payload, `sha256=${"0".repeat(64)}`),
@@ -151,19 +155,25 @@ test("webhook rejects invalid signatures before parsing even when disabled", asy
   );
   assert.equal(response.status, 401);
   assert.equal(calls.claimed, 0);
+  assert.equal(storageInitializations, 0);
   assert.equal(raw.length > 0, true);
 });
 
 test("webhook kill switch ignores signed events without claiming or queuing them", async () => {
   const payload = webhookPayload();
   const { signature } = signedBody(payload);
+  let storageInitializations = 0;
   const { dependencies, calls } = createWebhookDependencies({
     config: baseConfig({ disabled: true }),
+    initializeStorage: async () => {
+      storageInitializations += 1;
+    },
   });
   const response = await handleWebhook(requestFor(payload, signature), dependencies);
   assert.equal(response.status, 202);
   assert.equal(calls.claimed, 0);
   assert.equal(calls.queued.length, 0);
+  assert.equal(storageInitializations, 0);
 });
 
 test("webhook rejects request bodies larger than the configured cap", async () => {
@@ -250,7 +260,7 @@ test("event routing ignores bots and reviewer requests for anyone but Nitpick-Bo
   const checkSuite = {
     action: "completed",
     installation: { id: 7 },
-    repository: { full_name: "owner/repo" },
+    repository: { id: 11, full_name: "owner/repo" },
     sender: { login: "github-actions[bot]", type: "Bot" },
     check_suite: {
       app: { id: 999, slug: "external-ci" },
@@ -315,6 +325,7 @@ test("rate limits enforce cooldown and per-installation caps", async () => {
     installationId: 7,
     owner: "owner",
     repo: "repo",
+    repositoryId: 11,
     pullNumber: 42,
     now: new Date("2026-03-01T12:00:00Z"),
   });
@@ -461,6 +472,7 @@ test("dry run performs review work but never publishes checks, comments, or revi
   const calls = { policyRef: "", published: 0, requested: 0, logs: [], reviewerLookups: [] };
   const api = {
     getRepository: async () => ({
+      id: 11,
       defaultBranch: "main",
       ownerLogin: "owner",
       ownerType: "User",
@@ -513,6 +525,7 @@ test("dry run performs review work but never publishes checks, comments, or revi
     installationId: 7,
     owner: "owner",
     repo: "repo",
+    repositoryId: 11,
     pullNumber: 42,
     trigger: "pull_request",
     generation: 1,
@@ -542,12 +555,171 @@ test("dry run performs review work but never publishes checks, comments, or revi
       .filter((entry) => entry.event === "review_dry_run")
       .at(-1);
     assert.ok(dryRunLog);
-    assert.equal(
-      dryRunLog.fields.reviewerCount,
-      1,
-      JSON.stringify({ logs: calls.logs, reviewerLookups: calls.reviewerLookups })
+    assert.deepEqual(
+      Object.keys(dryRunLog.fields).sort(),
+      [
+        "checkConclusion",
+        "deliveryId",
+        "durationMs",
+        "installationId",
+        "outcome",
+        "pullNumber",
+        "repositoryId",
+        "trigger",
+      ].sort()
     );
+    assert.equal(dryRunLog.fields.outcome, "would_publish");
+    const completedLog = calls.logs.find((entry) => entry.event === "worker_completed");
+    assert.ok(completedLog);
+    assert.equal(completedLog.fields.outcome, "dry_run");
+    assert.equal(completedLog.fields.repositoryId, 11);
+    assert.equal(completedLog.fields.checkConclusion, "action_required");
+    assert.equal(typeof completedLog.fields.score, "number");
+    assert.equal(completedLog.fields.risk, "low");
+    assert.equal(completedLog.fields.retriesUsed, 0);
   } finally {
     global.fetch = originalFetch;
+  }
+});
+
+test("worker sanitizes model, parse, and Octokit failures and never logs PR canaries", async () => {
+  const canary = "CANARY_SECRET_123";
+  const originalFetch = global.fetch;
+  for (const failure of ["model", "parse", "octokit"]) {
+    const logs = [];
+    const publishedChecks = [];
+    const publishedComments = [];
+    let stickyUpdates = 0;
+    const api = {
+      getRepository: async () => ({
+        id: 11,
+        defaultBranch: "main",
+        ownerLogin: "owner",
+        ownerType: "User",
+      }),
+      getPullRequest: async () => ({
+        number: 42,
+        title: canary,
+        body: canary,
+        url: "https://github.com/owner/repo/pull/42",
+        headSha: "head-sha",
+        authorLogin: "author",
+        authorAssociation: "OWNER",
+        requestedReviewers: [],
+        isFork: false,
+        draft: false,
+        state: "open",
+      }),
+      getChangedFiles: async () => [
+        { filename: "src/change.ts", additions: 1, deletions: 0 },
+      ],
+      getClosingIssues: async () => [],
+      getCommitMessages: async () => [],
+      getDiff: async () => `diff --git a/file b/file\n+${canary}`,
+      getPolicyFile: async () => null,
+      getCheckRuns: async () => [
+        { name: "Build", status: "completed", conclusion: "success" },
+      ],
+      getReviews: async () => [],
+      hasWriteAccess: async () => true,
+      getUserType: async () => "User",
+      getComments: async () => [{ id: 1, body: canary }],
+      publishCheck: async (_owner, _repo, _sha, decision) => {
+        publishedChecks.push(decision);
+      },
+      upsertStickyComment: async (_owner, _repo, _number, body) => {
+        stickyUpdates += 1;
+        await api.getComments();
+        if (failure === "octokit" && stickyUpdates === 2) {
+          throw Object.assign(new Error(canary), { status: 503 });
+        }
+        publishedComments.push(body);
+      },
+      requestHumanReviewers: async () => {},
+    };
+    const payload = JSON.stringify({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              summary: "Review complete.",
+              intent: { status: "addressed", explanation: "The goal is met." },
+              findings: [],
+              risk: "low",
+              riskReason: "Small change.",
+              modelConfidence: 95,
+            }),
+          },
+        },
+      ],
+    });
+    global.fetch = async () => {
+      if (failure === "model") throw new Error(canary);
+      return new Response(failure === "parse" ? canary : payload, { status: 200 });
+    };
+    const job = {
+      kind: "review",
+      deliveryId: `delivery-${failure}`,
+      installationId: 7,
+      owner: "owner",
+      repo: "repo",
+      repositoryId: 11,
+      pullNumber: 42,
+      trigger: "pull_request",
+      generation: 1,
+    };
+    try {
+      await assert.rejects(
+        processServerJob(
+          {
+            config: baseConfig(),
+            deliveries: {
+              isCurrent: async () => true,
+              isInstallationEnabled: async () => true,
+            },
+            rateLimiter: { checkAndRecord: async () => ({ allowed: true }) },
+            createGitHubApi: async () => api,
+            logger: {
+              info: (event, fields) => logs.push({ event, fields }),
+              error: (event, fields) => logs.push({ event, fields }),
+            },
+          },
+          job
+        ),
+        (error) => {
+          assert.equal(error.message, "Nitpick review worker failed.");
+          assert.equal(error.message.includes(canary), false);
+          return true;
+        }
+      );
+    } finally {
+      global.fetch = originalFetch;
+    }
+    assert.equal(JSON.stringify(logs).includes(canary), false, failure);
+    assert.ok(logs.some((entry) => entry.event === "worker_started"));
+    assert.ok(logs.some((entry) => entry.event === "worker_failed"));
+    const failureLog = logs.find((entry) => entry.event === "worker_failed");
+    assert.equal(failureLog.fields.errorCode, "worker_failed");
+    assert.equal(failureLog.fields.errorName, "Error");
+    assert.equal(
+      failureLog.fields.httpStatus,
+      failure === "octokit" ? 503 : undefined
+    );
+    assert.equal(failureLog.fields.repositoryId, 11);
+    assert.equal(failureLog.fields.pullNumber, 42);
+    assert.equal(typeof failureLog.fields.durationMs, "number");
+    assert.equal(typeof failureLog.fields.retriesUsed, "number");
+    assert.ok(
+      publishedChecks.some(
+        (check) =>
+          check.conclusion === "failure" &&
+          check.summary.includes("Nitpick hit an internal error. Re-request a review to retry.")
+      )
+    );
+    assert.ok(
+      publishedComments.some((body) =>
+        body.includes("Nitpick hit an internal error. Re-request a review to retry.")
+      )
+    );
   }
 });

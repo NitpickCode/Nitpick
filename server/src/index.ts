@@ -52,6 +52,7 @@ function parseServerJob(message: string): ServerJob {
     value.kind === "review" &&
     typeof value.deliveryId === "string" &&
     positiveInteger(value.installationId) &&
+    positiveInteger(value.repositoryId) &&
     typeof value.owner === "string" &&
     typeof value.repo === "string" &&
     positiveInteger(value.pullNumber) &&
@@ -65,6 +66,7 @@ function parseServerJob(message: string): ServerJob {
       installationId: value.installationId,
       owner: value.owner,
       repo: value.repo,
+      repositoryId: value.repositoryId,
       pullNumber: value.pullNumber,
       generation: value.generation,
       trigger: value.trigger,
@@ -99,7 +101,6 @@ app.http("webhook", {
   route: "webhook",
   handler: async (request, context) => {
     try {
-      await initializeStorage();
       const result = await handleWebhook(
         { headers: request.headers, body: request.body },
         {
@@ -107,6 +108,7 @@ app.http("webhook", {
           deliveries: storage,
           queue: storage,
           logger: createLogger(context),
+          initializeStorage,
         }
       );
       return {
@@ -129,8 +131,8 @@ app.storageQueue("reviewWorker", {
   queueName: "review-jobs",
   connection: "AzureWebJobsStorage",
   handler: async (message: string, context) => {
-    await initializeStorage();
     const job = parseServerJob(message);
+    if (!config.disabled) await initializeStorage();
     await processServerJob(
       {
         config,

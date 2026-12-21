@@ -3,12 +3,23 @@ import { routeWebhookEvent } from "./routing";
 import { RequestBodyTooLargeError, readRawBody, verifyGitHubSignature } from "./signature";
 import type {
   HttpResponseLike,
+  ServerEventType,
   ServerJob,
   UnscheduledReviewJob,
   UnscheduledJob,
   WebhookDependencies,
   WebhookRequestLike,
 } from "./types";
+
+function eventType(value: string): ServerEventType | undefined {
+  return value === "pull_request" ||
+    value === "pull_request_review" ||
+    value === "issue_comment" ||
+    value === "check_suite" ||
+    value === "installation"
+    ? value
+    : undefined;
+}
 
 function response(status: number, message: string): HttpResponseLike {
   return {
@@ -68,10 +79,15 @@ export async function handleWebhook(
   if (!deliveryId || !eventName) {
     return response(400, "GitHub delivery and event headers are required.");
   }
+  const safeEventType = eventType(eventName);
 
   const jobs = routeWebhookEvent(eventName, deliveryId, payload, config.githubAppId);
   if (jobs.length === 0) {
-    logger.info("webhook_ignored", { deliveryId, eventName });
+    logger.info("webhook_ignored", {
+      deliveryId,
+      ...(safeEventType ? { eventType: safeEventType } : {}),
+      outcome: "ignored",
+    });
     return response(202, "Webhook event is not actionable.");
   }
 
@@ -79,7 +95,7 @@ export async function handleWebhook(
   if (!installationIsAllowed(config, installationId)) {
     logger.info("webhook_ignored", {
       deliveryId,
-      eventName,
+      ...(safeEventType ? { eventType: safeEventType } : {}),
       installationId,
       outcome: "installation_filtered",
     });
@@ -88,9 +104,14 @@ export async function handleWebhook(
 
   let claimed = false;
   try {
+    await dependencies.initializeStorage?.();
     claimed = await deliveries.claimDelivery(deliveryId);
     if (!claimed) {
-      logger.info("webhook_duplicate", { deliveryId, eventName, installationId });
+      logger.info("webhook_duplicate", {
+        deliveryId,
+        ...(safeEventType ? { eventType: safeEventType } : {}),
+        installationId,
+      });
       return response(202, "Webhook delivery was already received.");
     }
 
@@ -109,9 +130,8 @@ export async function handleWebhook(
     }
     logger.info("webhook_queued", {
       deliveryId,
-      eventName,
+      ...(safeEventType ? { eventType: safeEventType } : {}),
       installationId,
-      jobCount: jobs.length,
     });
     return response(202, "Webhook accepted.");
   } catch {
@@ -119,10 +139,19 @@ export async function handleWebhook(
       try {
         await deliveries.releaseDelivery(deliveryId);
       } catch {
-        logger.error("webhook_dedupe_release_failed", { deliveryId, eventName });
+        logger.error("webhook_dedupe_release_failed", {
+          deliveryId,
+          ...(safeEventType ? { eventType: safeEventType } : {}),
+        });
       }
     }
-    logger.error("webhook_enqueue_failed", { deliveryId, eventName, installationId });
+    logger.error("webhook_enqueue_failed", {
+      deliveryId,
+      ...(safeEventType ? { eventType: safeEventType } : {}),
+      installationId,
+      outcome: "failed",
+      errorCode: "webhook_enqueue_failed",
+    });
     return response(503, "Webhook could not be queued. GitHub may retry this delivery.");
   }
 }
