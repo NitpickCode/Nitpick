@@ -17,7 +17,7 @@
   },
   "scripts": {
     "build": "ncc build src/index.ts -o dist",
-    "test": "tsc -p tsconfig.test.json && node --test tests/scoring.test.cjs tests/review-comment.test.cjs tests/reviewer-safety.test.cjs tests/git-diff.test.cjs tests/cli.test.cjs tests/policy.test.cjs tests/check-run.test.cjs tests/commands.test.cjs tests/review.test.cjs",
+    "test": "tsc -p tsconfig.test.json && node --test tests/scoring.test.cjs tests/review-comment.test.cjs tests/reviewer-safety.test.cjs tests/git-diff.test.cjs tests/cli.test.cjs tests/action.test.cjs tests/policy.test.cjs tests/check-run.test.cjs tests/commands.test.cjs tests/review.test.cjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
