@@ -65,8 +65,8 @@ async function getToken(
   privateKey: string,
   owner: string,
   repo: string
-): Promise<string> {
-  if (!appId || !privateKey) return token;
+): Promise<{ token: string; login: string }> {
+  if (!appId || !privateKey) return { token, login: GITHUB_ACTIONS_BOT_LOGIN };
   const pem = normalisePem(privateKey);
   const auth = createAppAuth({ appId: String(appId).trim(), privateKey: pem });
   const appAuth = await auth({ type: "app" });
@@ -74,7 +74,8 @@ async function getToken(
     .getOctokit(appAuth.token)
     .rest.apps.getRepoInstallation({ owner, repo });
   const inst = await auth({ type: "installation", installationId: installation.id });
-  return inst.token;
+  const login = installation.app_slug ? `${installation.app_slug}[bot]` : NITPICK_BOT_LOGIN;
+  return { token: inst.token, login };
 }
 
 type OctokitClient = ReturnType<typeof github.getOctokit>;
@@ -281,9 +282,9 @@ async function runAction() {
       commentOnly = true;
     }
   } else if (appId && privateKey) {
-    const appToken = await getToken(githubToken, appId, privateKey, owner, repo);
-    writeOctokit = github.getOctokit(appToken);
-    postingLogin = NITPICK_BOT_LOGIN;
+    const appCredentials = await getToken(githubToken, appId, privateKey, owner, repo);
+    writeOctokit = github.getOctokit(appCredentials.token);
+    postingLogin = appCredentials.login;
   } else {
     core.warning(
       "NITPICK_REVIEW_TOKEN is not configured; falling back to GITHUB_TOKEN. Reviews will be COMMENT only."
@@ -574,37 +575,47 @@ async function runAction() {
     authorTrusted &&
     !commentOnly;
 
-  // Create or update the single Nitpick comment.
+  // Create or update the single Nitpick comment authored by this posting identity.
   const comments = await readOctokit.paginate(readOctokit.rest.issues.listComments, {
     owner,
     repo,
     issue_number: pr.number,
     per_page: 100,
   });
-  const existing = comments.find(
-    (comment) =>
-      comment.body?.includes(COMMENT_MARKER) ||
-      comment.body?.includes(LEGACY_COMMENT_MARKER)
-  );
-  if (existing) {
-    await withWriteFallback((client) =>
-      client.rest.issues.updateComment({
-        owner,
-        repo,
-        comment_id: existing.id,
-        body: commentBody,
-      })
+  const findOwnedStatusComment = (login: string) => {
+    const normalizedLogin = login.toLowerCase();
+    return comments.find(
+      (comment) =>
+        comment.user?.login?.toLowerCase() === normalizedLogin &&
+        (comment.body?.includes(COMMENT_MARKER) ||
+          comment.body?.includes(LEGACY_COMMENT_MARKER))
     );
-  } else {
-    await withWriteFallback((client) =>
-      client.rest.issues.createComment({
-        owner,
-        repo,
-        issue_number: pr.number,
-        body: commentBody,
-      })
-    );
-  }
+  };
+  await withWriteFallback(async (client) => {
+    const existing = findOwnedStatusComment(postingLogin);
+    if (existing) {
+      try {
+        await client.rest.issues.updateComment({
+          owner,
+          repo,
+          comment_id: existing.id,
+          body: commentBody,
+        });
+        return;
+      } catch (error) {
+        if (!isRecord(error) || error.status !== 403) throw error;
+        core.warning(
+          `Could not update status comment ${existing.id}; posting a new comment: ${errorMessage(error)}`
+        );
+      }
+    }
+    await client.rest.issues.createComment({
+      owner,
+      repo,
+      issue_number: pr.number,
+      body: commentBody,
+    });
+  });
 
   const ourLogins = new Set(
     [postingLogin, NITPICK_BOT_LOGIN, LEGACY_NITPICK_BOT_LOGIN].map((login) =>
