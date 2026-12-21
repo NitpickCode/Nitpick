@@ -67,6 +67,45 @@ test("review call uses the optional fallback model after primary failure", async
   }
 });
 
+test("fallback credentials and base URL are used only for the fallback model", async () => {
+  const originalFetch = global.fetch;
+  const attempts = [];
+  global.fetch = async (url, init) => {
+    const payload = JSON.parse(init.body);
+    attempts.push({ url: String(url), authorization: init.headers.Authorization, model: payload.model });
+    return payload.model === "primary"
+      ? new Response("temporary", { status: 503, statusText: "Unavailable" })
+      : successResponse();
+  };
+  try {
+    const outcome = await reviewDiff("diff", {
+      apiKey: "primary-key",
+      baseURL: "https://primary.invalid/v1",
+      model: "primary",
+      fallbackApiKey: "fallback-key",
+      fallbackBaseURL: "https://fallback.invalid/v2",
+      fallbackModel: "backup",
+      maxAttempts: 1,
+      retryBaseDelayMs: 0,
+    });
+    assert.equal(outcome.parsed, true);
+    assert.deepEqual(attempts, [
+      {
+        url: "https://primary.invalid/v1/chat/completions",
+        authorization: "Bearer primary-key",
+        model: "primary",
+      },
+      {
+        url: "https://fallback.invalid/v2/chat/completions",
+        authorization: "Bearer fallback-key",
+        model: "backup",
+      },
+    ]);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
 test("review fails closed with a clear message when the provider is unavailable", async () => {
   const originalFetch = global.fetch;
   global.fetch = async () =>

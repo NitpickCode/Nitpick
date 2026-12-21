@@ -55,6 +55,8 @@ export interface ReviewOptions {
   apiKey: string;
   model?: string;
   fallbackModel?: string;
+  fallbackBaseURL?: string;
+  fallbackApiKey?: string;
   maxAttempts?: number;
   retryBaseDelayMs?: number;
   maxDiffChars?: number;
@@ -342,9 +344,10 @@ export async function reviewDiff(
       );
     }
     try {
+      const fallbackBaseURL = options.fallbackBaseURL ?? baseURL;
       raw = await requestModel(
-        url,
-        options.apiKey,
+        `${fallbackBaseURL.replace(/\/+$/, "")}/chat/completions`,
+        options.fallbackApiKey ?? options.apiKey,
         options.fallbackModel,
         messages,
         maxAttempts,

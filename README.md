@@ -87,6 +87,12 @@ is deprecated. Without a valid `review-token`, Nitpick now uses `GITHUB_TOKEN` o
 comment writes and never approves. Configure `NITPICK_REVIEW_TOKEN` for bot-authored
 reviews and approvals.
 
+## Hosted server (Azure)
+
+Nitpick can also run as the Nitpick-Bot GitHub App, with a required `Nitpick` check
+instead of an approving bot review. The hosted server and `.nitpick.yml` policy setup
+are documented in [docs/azure.md](docs/azure.md).
+
 ### Sure-o-meter and human review
 
 Every review starts with a 0-100 score and short explanations for risk, size, and model

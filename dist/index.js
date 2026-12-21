@@ -38437,9 +38437,10 @@ exports.SENSITIVE_PATH_PATTERNS = [
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.NITPICK_COMMENT_MARKER = void 0;
 exports.formatSureOMeter = formatSureOMeter;
 exports.buildStatusComment = buildStatusComment;
-const COMMENT_MARKER = "<!-- nitpick-status -->";
+exports.NITPICK_COMMENT_MARKER = "<!-- nitpick-status -->";
 function formatFinding(finding) {
     const icon = finding.severity === "critical" ? "🔴" : finding.severity === "high" ? "🟠" : "🟡";
     let body = `${icon} **${finding.title}** (${finding.severity})\n\n${finding.explanation}`;
@@ -38517,7 +38518,7 @@ function buildStatusComment(outcome, meter, statusNotes, maxDiffChars) {
         ? `\n\n> ${notes.join("\n>\n> ")}\n`
         : "";
     const statusBlock = statusNotes.filter(Boolean).join("\n\n");
-    return `${COMMENT_MARKER}\n### ${heading}\n\n${reviewText}${noteBlock}${statusBlock ? `\n\n${statusBlock}` : ""}\n\n${formatSureOMeter(meter)}`;
+    return `${exports.NITPICK_COMMENT_MARKER}\n### ${heading}\n\n${reviewText}${noteBlock}${statusBlock ? `\n\n${statusBlock}` : ""}\n\n${formatSureOMeter(meter)}`;
 }
 
 
@@ -38772,7 +38773,8 @@ async function reviewDiff(diff, options) {
             throw new Error(`Nitpick could not complete the model review with "${model}": ${primaryMessage}`);
         }
         try {
-            raw = await requestModel(url, options.apiKey, options.fallbackModel, messages, maxAttempts, retryBaseDelayMs, timeoutMs);
+            const fallbackBaseURL = options.fallbackBaseURL ?? baseURL;
+            raw = await requestModel(`${fallbackBaseURL.replace(/\/+$/, "")}/chat/completions`, options.fallbackApiKey ?? options.apiKey, options.fallbackModel, messages, maxAttempts, retryBaseDelayMs, timeoutMs);
         }
         catch (fallbackError) {
             const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : "unknown model error";

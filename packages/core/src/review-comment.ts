@@ -1,6 +1,6 @@
 import type { SureOMeter } from "./scoring";
 
-const COMMENT_MARKER = "<!-- nitpick-status -->";
+export const NITPICK_COMMENT_MARKER = "<!-- nitpick-status -->";
 
 type Severity = "critical" | "high" | "medium";
 
@@ -122,5 +122,5 @@ export function buildStatusComment(
     : "";
   const statusBlock = statusNotes.filter(Boolean).join("\n\n");
 
-  return `${COMMENT_MARKER}\n### ${heading}\n\n${reviewText}${noteBlock}${statusBlock ? `\n\n${statusBlock}` : ""}\n\n${formatSureOMeter(meter)}`;
+  return `${NITPICK_COMMENT_MARKER}\n### ${heading}\n\n${reviewText}${noteBlock}${statusBlock ? `\n\n${statusBlock}` : ""}\n\n${formatSureOMeter(meter)}`;
 }

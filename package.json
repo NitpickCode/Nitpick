@@ -4,6 +4,10 @@
   "description": "Free, open-source AI code and PR reviewer. CLI + GitHub Action. Bugs and security only, no style nitpicks.",
   "license": "MIT",
   "main": "dist/index.js",
+  "workspaces": [
+    "packages/core",
+    "server"
+  ],
   "bin": {
     "nitpick": "bin/nitpick.js"
   },
@@ -17,7 +21,9 @@
   },
   "scripts": {
     "build": "ncc build src/index.ts -o dist",
-    "test": "tsc -p tsconfig.test.json && node --test tests/scoring.test.cjs tests/review-comment.test.cjs tests/reviewer-safety.test.cjs tests/git-diff.test.cjs tests/cli.test.cjs tests/policy.test.cjs tests/check-run.test.cjs tests/commands.test.cjs tests/review.test.cjs",
+    "build:server": "npm run build --workspace @nitpick/server",
+    "start:server": "npm run start --workspace @nitpick/server",
+    "test": "tsc -p tsconfig.test.json && node --test tests/scoring.test.cjs tests/review-comment.test.cjs tests/reviewer-safety.test.cjs tests/git-diff.test.cjs tests/cli.test.cjs tests/policy.test.cjs tests/check-run.test.cjs tests/commands.test.cjs tests/review.test.cjs tests/server.test.cjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

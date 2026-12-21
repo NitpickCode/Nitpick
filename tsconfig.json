@@ -8,5 +8,5 @@
     "skipLibCheck": true,
     "outDir": "lib"
   },
-  "include": ["src"]
+  "include": ["src", "packages/core/src", "server/src"]
 }
