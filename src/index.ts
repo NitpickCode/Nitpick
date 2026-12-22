@@ -397,6 +397,8 @@ async function runAction() {
     intentContext,
     requireScoring: true,
     authorText,
+    onRawModelResponse: (response) =>
+      core.info(`Nitpick raw model response: ${response}`),
   });
   const { result, parsed, truncated } = outcome;
   const complete = parsed && !truncated;

@@ -12,6 +12,8 @@
   "include": [
     "src/index.ts",
     "src/git-diff.ts",
-    "packages/core/src/**/*.ts"
+    "packages/core/src/**/*.ts",
+    "server/src/**/*.ts",
+    "tests/server-log-types.test.ts"
   ]
 }

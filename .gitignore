@@ -3,3 +3,5 @@ lib
 .test-dist
 *.pem
 .env
+server/dist
+server/local.settings.json

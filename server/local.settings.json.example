@@ -1,0 +1,20 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "FUNCTIONS_WORKER_RUNTIME": "node",
+    "GITHUB_APP_ID": "replace-with-app-id",
+    "GITHUB_WEBHOOK_SECRET": "replace-with-webhook-secret",
+    "GITHUB_APP_PRIVATE_KEY": "-----BEGIN RSA PRIVATE KEY-----\\nreplace-with-private-key\\n-----END RSA PRIVATE KEY-----",
+    "AI_API_KEY": "replace-with-ai-provider-key",
+    "AI_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "MODEL": "gemini-2.0-flash",
+    "DRY_RUN": "true",
+    "DISABLED": "false",
+    "MAX_WEBHOOK_BODY_BYTES": "1000000",
+    "MAX_DIFF_CHARS": "60000",
+    "INSTALLATION_DAILY_REVIEW_CAP": "100",
+    "REPOSITORY_DAILY_REVIEW_CAP": "30",
+    "PR_COOLDOWN_MINUTES": "15"
+  }
+}

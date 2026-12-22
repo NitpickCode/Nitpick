@@ -48,6 +48,7 @@ export interface ReviewOutcome {
   result: ReviewResult;
   parsed: boolean;
   truncated: boolean;
+  retriesUsed: number;
 }
 
 export interface ReviewOptions {
@@ -55,6 +56,8 @@ export interface ReviewOptions {
   apiKey: string;
   model?: string;
   fallbackModel?: string;
+  fallbackBaseURL?: string;
+  fallbackApiKey?: string;
   maxAttempts?: number;
   retryBaseDelayMs?: number;
   maxDiffChars?: number;
@@ -62,6 +65,8 @@ export interface ReviewOptions {
   intentContext?: IntentContext;
   requireScoring?: boolean;
   authorText?: AuthorProvidedText;
+  onRawModelResponse?: (response: string) => void;
+  onRetry?: () => void;
 }
 
 const AI_TIMEOUT_MS = 120_000;
@@ -234,9 +239,11 @@ async function requestModel(
   messages: Array<{ role: "system" | "user"; content: string }>,
   maxAttempts: number,
   retryBaseDelayMs: number,
-  timeoutMs: number
-): Promise<string> {
+  timeoutMs: number,
+  onRetry?: () => void
+): Promise<{ response: string; retriesUsed: number }> {
   let lastError: unknown;
+  let retriesUsed = 0;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       const response = await fetch(url, {
@@ -259,7 +266,7 @@ async function requestModel(
         if (!RETRYABLE_STATUS_CODES.has(response.status)) throw error;
         lastError = error;
       } else {
-        return await response.text();
+        return { response: await response.text(), retriesUsed };
       }
     } catch (error) {
       if (!isRetryableError(error)) {
@@ -271,6 +278,8 @@ async function requestModel(
       lastError = error;
     }
     if (attempt + 1 < maxAttempts) {
+      retriesUsed += 1;
+      onRetry?.();
       const exponentialDelay = retryBaseDelayMs * 2 ** attempt;
       await sleep(exponentialDelay + Math.random() * Math.max(1, retryBaseDelayMs));
     }
@@ -323,16 +332,20 @@ export async function reviewDiff(
   const retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 500);
   const timeoutMs = options.timeoutMs ?? AI_TIMEOUT_MS;
   let raw: string;
+  let retriesUsed = 0;
   try {
-    raw = await requestModel(
+    const primary = await requestModel(
       url,
       options.apiKey,
       model,
       messages,
       maxAttempts,
       retryBaseDelayMs,
-      timeoutMs
+      timeoutMs,
+      options.onRetry
     );
+    raw = primary.response;
+    retriesUsed += primary.retriesUsed;
   } catch (primaryError) {
     const primaryMessage =
       primaryError instanceof Error ? primaryError.message : "unknown model error";
@@ -342,15 +355,19 @@ export async function reviewDiff(
       );
     }
     try {
-      raw = await requestModel(
-        url,
-        options.apiKey,
+      const fallbackBaseURL = options.fallbackBaseURL ?? baseURL;
+      const fallback = await requestModel(
+        `${fallbackBaseURL.replace(/\/+$/, "")}/chat/completions`,
+        options.fallbackApiKey ?? options.apiKey,
         options.fallbackModel,
         messages,
         maxAttempts,
         retryBaseDelayMs,
-        timeoutMs
+        timeoutMs,
+        options.onRetry
       );
+      raw = fallback.response;
+      retriesUsed += fallback.retriesUsed;
     } catch (fallbackError) {
       const fallbackMessage =
         fallbackError instanceof Error ? fallbackError.message : "unknown model error";
@@ -365,6 +382,7 @@ export async function reviewDiff(
   try {
     payload = JSON.parse(raw);
   } catch {
+    options.onRawModelResponse?.(raw);
     throw new Error(
       `The model endpoint returned non-JSON (${raw.slice(0, 200)}). Check the configured base URL.`
     );
@@ -382,5 +400,6 @@ export async function reviewDiff(
     Boolean(intentContext),
     Boolean(options.requireScoring)
   );
-  return { result, parsed, truncated };
+  if (!parsed) options.onRawModelResponse?.(content);
+  return { result, parsed, truncated, retriesUsed };
 }

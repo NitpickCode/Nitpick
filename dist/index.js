@@ -44540,9 +44540,10 @@ exports.SENSITIVE_PATH_PATTERNS = [
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.NITPICK_COMMENT_MARKER = void 0;
 exports.formatSureOMeter = formatSureOMeter;
 exports.buildStatusComment = buildStatusComment;
-const COMMENT_MARKER = "<!-- nitpick-status -->";
+exports.NITPICK_COMMENT_MARKER = "<!-- nitpick-status -->";
 function formatFinding(finding) {
     const icon = finding.severity === "critical" ? "🔴" : finding.severity === "high" ? "🟠" : "🟡";
     let body = `${icon} **${finding.title}** (${finding.severity})\n\n${finding.explanation}`;
@@ -44620,7 +44621,7 @@ function buildStatusComment(outcome, meter, statusNotes, maxDiffChars) {
         ? `\n\n> ${notes.join("\n>\n> ")}\n`
         : "";
     const statusBlock = statusNotes.filter(Boolean).join("\n\n");
-    return `${COMMENT_MARKER}\n### ${heading}\n\n${reviewText}${noteBlock}${statusBlock ? `\n\n${statusBlock}` : ""}\n\n${formatSureOMeter(meter)}`;
+    return `${exports.NITPICK_COMMENT_MARKER}\n### ${heading}\n\n${reviewText}${noteBlock}${statusBlock ? `\n\n${statusBlock}` : ""}\n\n${formatSureOMeter(meter)}`;
 }
 
 
@@ -44780,8 +44781,9 @@ class ModelHttpError extends Error {
 async function sleep(milliseconds) {
     await new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
-async function requestModel(url, apiKey, model, messages, maxAttempts, retryBaseDelayMs, timeoutMs) {
+async function requestModel(url, apiKey, model, messages, maxAttempts, retryBaseDelayMs, timeoutMs, onRetry) {
     let lastError;
+    let retriesUsed = 0;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
             const response = await fetch(url, {
@@ -44806,7 +44808,7 @@ async function requestModel(url, apiKey, model, messages, maxAttempts, retryBase
                 lastError = error;
             }
             else {
-                return await response.text();
+                return { response: await response.text(), retriesUsed };
             }
         }
         catch (error) {
@@ -44818,6 +44820,8 @@ async function requestModel(url, apiKey, model, messages, maxAttempts, retryBase
             lastError = error;
         }
         if (attempt + 1 < maxAttempts) {
+            retriesUsed += 1;
+            onRetry?.();
             const exponentialDelay = retryBaseDelayMs * 2 ** attempt;
             await sleep(exponentialDelay + Math.random() * Math.max(1, retryBaseDelayMs));
         }
@@ -44866,8 +44870,11 @@ async function reviewDiff(diff, options) {
     const retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 500);
     const timeoutMs = options.timeoutMs ?? AI_TIMEOUT_MS;
     let raw;
+    let retriesUsed = 0;
     try {
-        raw = await requestModel(url, options.apiKey, model, messages, maxAttempts, retryBaseDelayMs, timeoutMs);
+        const primary = await requestModel(url, options.apiKey, model, messages, maxAttempts, retryBaseDelayMs, timeoutMs, options.onRetry);
+        raw = primary.response;
+        retriesUsed += primary.retriesUsed;
     }
     catch (primaryError) {
         const primaryMessage = primaryError instanceof Error ? primaryError.message : "unknown model error";
@@ -44875,7 +44882,10 @@ async function reviewDiff(diff, options) {
             throw new Error(`Nitpick could not complete the model review with "${model}": ${primaryMessage}`);
         }
         try {
-            raw = await requestModel(url, options.apiKey, options.fallbackModel, messages, maxAttempts, retryBaseDelayMs, timeoutMs);
+            const fallbackBaseURL = options.fallbackBaseURL ?? baseURL;
+            const fallback = await requestModel(`${fallbackBaseURL.replace(/\/+$/, "")}/chat/completions`, options.fallbackApiKey ?? options.apiKey, options.fallbackModel, messages, maxAttempts, retryBaseDelayMs, timeoutMs, options.onRetry);
+            raw = fallback.response;
+            retriesUsed += fallback.retriesUsed;
         }
         catch (fallbackError) {
             const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : "unknown model error";
@@ -44888,6 +44898,7 @@ async function reviewDiff(diff, options) {
         payload = JSON.parse(raw);
     }
     catch {
+        options.onRawModelResponse?.(raw);
         throw new Error(`The model endpoint returned non-JSON (${raw.slice(0, 200)}). Check the configured base URL.`);
     }
     const choices = isRecord(payload) && Array.isArray(payload.choices) ? payload.choices : [];
@@ -44898,7 +44909,9 @@ async function reviewDiff(diff, options) {
         throw new Error("The model returned no choices.");
     }
     const { parsed, result } = parseResult(content, Boolean(intentContext), Boolean(options.requireScoring));
-    return { result, parsed, truncated };
+    if (!parsed)
+        options.onRawModelResponse?.(content);
+    return { result, parsed, truncated, retriesUsed };
 }
 
 
@@ -45405,6 +45418,7 @@ async function runAction() {
         intentContext,
         requireScoring: true,
         authorText,
+        onRawModelResponse: (response) => core.info(`Nitpick raw model response: ${response}`),
     });
     const { result, parsed, truncated } = outcome;
     const complete = parsed && !truncated;
