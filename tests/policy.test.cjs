@@ -40,6 +40,18 @@ test("policy parsing rejects invalid versions and malformed YAML", () => {
   assert.equal(malformed.valid, false);
 });
 
+test("policy parsing rejects invalid size ranges, empty rule paths, and unknown keys", () => {
+  const badSize = parsePolicy("version: 1\nsize:\n  small: 400\n  medium: 100\n");
+  assert.equal(badSize.valid, false);
+  if (!badSize.valid) assert.match(badSize.error, /size\.small must be less than size\.medium/);
+  const emptyPaths = parsePolicy("version: 1\nrules:\n  - paths: []\n    seats: 1\n");
+  assert.equal(emptyPaths.valid, false);
+  if (!emptyPaths.valid) assert.match(emptyPaths.error, /rules\.0\.paths/);
+  const unknownKey = parsePolicy("version: 1\nextra: true\n");
+  assert.equal(unknownKey.valid, false);
+  if (!unknownKey.valid) assert.match(unknownKey.error, /extra/);
+});
+
 test("policy loading requests the policy only from the supplied default branch", async () => {
   const calls = [];
   const result = await loadPolicyFromDefaultBranch("main", async (path, ref) => {
