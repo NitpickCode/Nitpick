@@ -65,7 +65,6 @@ export interface ReviewOptions {
   intentContext?: IntentContext;
   requireScoring?: boolean;
   authorText?: AuthorProvidedText;
-  onRawModelResponse?: (response: string) => void;
   onRetry?: () => void;
 }
 
@@ -132,9 +131,8 @@ function parseResult(
   requireScoring: boolean
 ): { parsed: boolean; result: ReviewResult } {
   const cleaned = extractJson(raw);
-  const snippet = raw.trim().replace(/\s+/g, " ").slice(0, 200);
   const fallback: ReviewResult = {
-    summary: `Nitpick could not parse the model's response. It began: ${snippet}`,
+    summary: "Nitpick could not parse the model's response.",
     findings: [],
   };
   let data: unknown;
@@ -194,11 +192,22 @@ function parseResult(
     typeof data.riskReason === "string" &&
     Boolean(data.riskReason.trim()) &&
     confidenceValid;
+  const parsed =
+    typeof data.summary === "string" &&
+    Array.isArray(data.findings) &&
+    dropped === 0 &&
+    (!requireIntent || Boolean(intent)) &&
+    (!requireScoring || scoringValid);
+
+  if (!parsed) {
+    return {
+      parsed: false,
+      result: { ...fallback, findings },
+    };
+  }
+
   return {
-    parsed:
-      dropped === 0 &&
-      (!requireIntent || Boolean(intent)) &&
-      (!requireScoring || scoringValid),
+    parsed: true,
     result: {
       summary: String(data.summary ?? ""),
       findings,
@@ -220,11 +229,8 @@ function isRetryableError(error: unknown): boolean {
 }
 
 class ModelHttpError extends Error {
-  constructor(
-    readonly status: number,
-    readonly statusText: string
-  ) {
-    super(`Model call failed with ${status}${statusText ? ` ${statusText}` : ""}.`);
+  constructor(readonly status: number) {
+    super(`Model call failed with HTTP ${status}.`);
   }
 }
 
@@ -262,7 +268,7 @@ async function requestModel(
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!response.ok) {
-        const error = new ModelHttpError(response.status, response.statusText);
+        const error = new ModelHttpError(response.status);
         if (!RETRYABLE_STATUS_CODES.has(response.status)) throw error;
         lastError = error;
       } else {
@@ -271,9 +277,7 @@ async function requestModel(
     } catch (error) {
       if (!isRetryableError(error)) {
         if (error instanceof ModelHttpError) throw error;
-        throw new Error(
-          `Could not reach the model at ${url}: ${error instanceof Error ? error.message : "unknown error"}`
-        );
+        throw new Error("Could not reach the model endpoint.");
       }
       lastError = error;
     }
@@ -284,7 +288,7 @@ async function requestModel(
       await sleep(exponentialDelay + Math.random() * Math.max(1, retryBaseDelayMs));
     }
   }
-  throw lastError instanceof Error
+  throw lastError instanceof ModelHttpError
     ? lastError
     : new Error("Model request failed after retrying.");
 }
@@ -382,10 +386,7 @@ export async function reviewDiff(
   try {
     payload = JSON.parse(raw);
   } catch {
-    options.onRawModelResponse?.(raw);
-    throw new Error(
-      `The model endpoint returned non-JSON (${raw.slice(0, 200)}). Check the configured base URL.`
-    );
+    throw new Error("The model endpoint returned non-JSON. Check the configured base URL.");
   }
   const choices = isRecord(payload) && Array.isArray(payload.choices) ? payload.choices : [];
   const firstChoice = choices[0];
@@ -400,6 +401,5 @@ export async function reviewDiff(
     Boolean(intentContext),
     Boolean(options.requireScoring)
   );
-  if (!parsed) options.onRawModelResponse?.(content);
   return { result, parsed, truncated, retriesUsed };
 }
