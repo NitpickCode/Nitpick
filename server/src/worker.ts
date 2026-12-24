@@ -567,7 +567,6 @@ async function runReview(
           },
     requireScoring: true,
     authorText,
-    onRawModelResponse: () => undefined,
     onRetry: () => {
       failureTarget.retriesUsed += 1;
     },

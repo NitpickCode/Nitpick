@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { reviewDiff } = require("../.test-dist/packages/core/src/review.js");
+const { buildStatusComment } = require("../.test-dist/packages/core/src/review-comment.js");
 
 function successResponse() {
   return new Response(
@@ -16,6 +17,135 @@ function successResponse() {
     { status: 200, headers: { "content-type": "application/json" } }
   );
 }
+
+async function reviewPayload(payload) {
+  const originalFetch = global.fetch;
+  global.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify(payload),
+          },
+        }],
+      }),
+      { status: 200 }
+    );
+
+  try {
+    return await reviewDiff("diff", {
+      apiKey: "test-key",
+      maxAttempts: 1,
+    });
+  } finally {
+    global.fetch = originalFetch;
+  }
+}
+
+const genericIncompleteSummary = "Nitpick could not parse the model's response.";
+const validFinding = {
+  file: "example.js",
+  line: 1,
+  severity: "medium",
+  title: "Wrong total",
+  explanation: "Expected zero.",
+};
+
+test("review call preserves a valid finding", async () => {
+  const originalFetch = global.fetch;
+  global.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              summary: "Reviewed.",
+              findings: [{
+                file: "example.js",
+                line: 1,
+                severity: "medium",
+                title: "Wrong total",
+                explanation: "Expected zero.",
+              }],
+            }),
+          },
+        }],
+      }),
+      { status: 200 }
+    );
+
+  try {
+    const outcome = await reviewDiff("diff", {
+      apiKey: "test-key",
+      maxAttempts: 1,
+    });
+
+    assert.equal(outcome.parsed, true);
+    assert.equal(outcome.result.findings.length, 1);
+    assert.equal(outcome.result.findings[0].title, "Wrong total");
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("missing summary makes an otherwise valid finding incomplete", async () => {
+  const outcome = await reviewPayload({ findings: [validFinding] });
+
+  assert.equal(outcome.parsed, false);
+  assert.equal(outcome.result.summary, genericIncompleteSummary);
+  assert.deepEqual(outcome.result.findings, [validFinding]);
+});
+
+test("non-string summary is replaced and does not leak", async () => {
+  const canary = "PRIVATE_NON_STRING_SUMMARY_CANARY";
+  const outcome = await reviewPayload({
+    summary: { private: canary },
+    findings: [validFinding],
+  });
+
+  assert.equal(outcome.parsed, false);
+  assert.equal(outcome.result.summary, genericIncompleteSummary);
+  assert.deepEqual(outcome.result.findings, [validFinding]);
+  assert.equal(JSON.stringify(outcome).includes(canary), false);
+});
+
+test("missing findings replaces a private summary with the generic incomplete summary", async () => {
+  const canary = "PRIVATE_MISSING_FINDINGS_CANARY";
+  const outcome = await reviewPayload({ summary: canary });
+
+  assert.equal(outcome.parsed, false);
+  assert.equal(outcome.result.summary, genericIncompleteSummary);
+  assert.deepEqual(outcome.result.findings, []);
+  assert.equal(JSON.stringify(outcome).includes(canary), false);
+});
+
+test("non-array findings replaces a private summary with the generic incomplete summary", async () => {
+  const canary = "PRIVATE_NON_ARRAY_FINDINGS_CANARY";
+  const outcome = await reviewPayload({ summary: canary, findings: {} });
+
+  assert.equal(outcome.parsed, false);
+  assert.equal(outcome.result.summary, genericIncompleteSummary);
+  assert.deepEqual(outcome.result.findings, []);
+  assert.equal(JSON.stringify(outcome).includes(canary), false);
+});
+
+test("invalid findings are discarded while valid findings are preserved", async () => {
+  const canary = "PRIVATE_MIXED_FINDINGS_CANARY";
+  const outcome = await reviewPayload({
+    summary: canary,
+    findings: [
+      validFinding,
+      { ...validFinding, line: 0, title: "Invalid line" },
+      "invalid finding",
+    ],
+  });
+
+  assert.equal(outcome.parsed, false);
+  assert.equal(outcome.result.summary, genericIncompleteSummary);
+  assert.deepEqual(outcome.result.findings, [validFinding]);
+  assert.equal(JSON.stringify(outcome).includes(canary), false);
+  assert.equal(JSON.stringify(outcome).includes("Invalid line"), false);
+});
 
 test("review call retries transient provider errors", async () => {
   const originalFetch = global.fetch;
@@ -42,13 +172,13 @@ test("review call retries transient provider errors", async () => {
   }
 });
 
-test("raw model response logging is injected only for unparseable model content", async () => {
+test("malformed inner model content is replaced with a generic incomplete summary", async () => {
   const originalFetch = global.fetch;
-  const loggedResponses = [];
+  const canary = "PRIVATE_RESPONSE_CANARY";
   global.fetch = async () =>
     new Response(
       JSON.stringify({
-        choices: [{ message: { content: "unparseable model response" } }],
+        choices: [{ message: { content: canary } }],
       }),
       { status: 200 }
     );
@@ -56,10 +186,64 @@ test("raw model response logging is injected only for unparseable model content"
     const outcome = await reviewDiff("diff", {
       apiKey: "test-key",
       maxAttempts: 1,
-      onRawModelResponse: (response) => loggedResponses.push(response),
     });
     assert.equal(outcome.parsed, false);
-    assert.deepEqual(loggedResponses, ["unparseable model response"]);
+    assert.equal(outcome.result.summary, "Nitpick could not parse the model's response.");
+    assert.doesNotMatch(JSON.stringify(outcome), new RegExp(canary));
+
+    const comment = buildStatusComment(
+      outcome,
+      {
+        risk: "high",
+        riskReason: "No valid model risk assessment.",
+        size: "small",
+        linesChanged: 1,
+        filesChanged: 1,
+        modelConfidence: 0,
+        score: 0,
+        intentCapApplied: false,
+        intentCapReason: "",
+        reviewerDirectedText: false,
+        authorTrusted: true,
+        humanReviewNeeded: true,
+        humanReviewReasons: [],
+      },
+      [],
+      60_000
+    );
+    assert.doesNotMatch(comment, new RegExp(canary));
+    assert.match(comment, /could not parse the model's response/i);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("invalid structured model output does not leak its summary", async () => {
+  const originalFetch = global.fetch;
+  const canary = "PRIVATE_RESPONSE_CANARY";
+  global.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              summary: canary,
+              findings: [],
+              intent: null,
+            }),
+          },
+        }],
+      }),
+      { status: 200 }
+    );
+  try {
+    const outcome = await reviewDiff("diff", {
+      apiKey: "test-key",
+      maxAttempts: 1,
+      requireScoring: true,
+    });
+    assert.equal(outcome.parsed, false);
+    assert.doesNotMatch(JSON.stringify(outcome), new RegExp(canary));
   } finally {
     global.fetch = originalFetch;
   }

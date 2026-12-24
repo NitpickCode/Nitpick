@@ -397,10 +397,8 @@ async function runAction() {
     intentContext,
     requireScoring: true,
     authorText,
-    onRawModelResponse: (response) =>
-      core.info(`Nitpick raw model response: ${response}`),
   });
-  const { result, parsed, truncated } = outcome;
+  const { result, parsed, truncated, retriesUsed } = outcome;
   const complete = parsed && !truncated;
   const [checkRunsResponse, changedFiles, existingReviews, pullDetails, repositoryDetails] =
     await Promise.all([
@@ -477,7 +475,8 @@ async function runAction() {
         : "passed";
   core.info(
     `Nitpick found ${result.findings.length} issue(s)` +
-      `${truncated ? " (diff truncated)" : ""}${parsed ? "" : " (incomplete model response)"}.`
+      `${truncated ? " (diff truncated)" : ""}${parsed ? "" : " (incomplete model response)"}` +
+      `${retriesUsed ? ` after ${retriesUsed} ${retriesUsed === 1 ? "retry" : "retries"}` : ""}.`
   );
 
   const reviewersFromInput = parseReviewerInput(humanReviewersInput);
