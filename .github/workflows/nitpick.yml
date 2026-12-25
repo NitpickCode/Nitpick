@@ -1,4 +1,5 @@
 name: Nitpick
+
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited, review_requested]
@@ -15,11 +16,11 @@ permissions:
 jobs:
   review:
     name: review
-    if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - uses: NitpickCode/nitpick@v1
         with:
           review-token: ${{ secrets.NITPICK_REVIEW_TOKEN }}
           ai-api-key: ${{ secrets.GEMINI_API_KEY }}
-          human-reviewers: fiyinekisola
+          ai-base-url: https://generativelanguage.googleapis.com/v1beta/openai/
+          human-reviewers: fiyinekisola, alosikeniyif
