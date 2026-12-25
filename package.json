@@ -29,7 +29,7 @@
   "dependencies": {
     "@actions/core": "^1.10.1",
     "@actions/github": "^6.0.0",
-    "@octokit/auth-app": "^6.1.1",
+    "@octokit/auth-app": "^8.3.1",
     "openai": "^7.80.0",
     "yaml": "^2.6.1",
     "zod": "^4.6.7"
