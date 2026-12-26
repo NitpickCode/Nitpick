@@ -6,7 +6,8 @@
   "main": "dist/index.js",
   "workspaces": [
     "packages/core",
-    "server"
+    "server",
+    "cloudflare"
   ],
   "bin": {
     "nitpick": "bin/nitpick.js"
@@ -61,5 +62,9 @@
   ],
   "publishConfig": {
     "access": "public"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261217.1": true
   }
 }

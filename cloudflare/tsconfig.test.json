@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "noEmit": false,
+    "rootDir": "..",
+    "outDir": "../.test-dist/cloudflare-tests"
+  },
+  "include": [
+    "src/storage.ts",
+    "src/rate-limit.ts"
+  ]
+}
