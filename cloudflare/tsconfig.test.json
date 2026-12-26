@@ -8,6 +8,7 @@
     "outDir": "../.test-dist/cloudflare-tests"
   },
   "include": [
+    "src/index.ts",
     "src/storage.ts",
     "src/rate-limit.ts"
   ]

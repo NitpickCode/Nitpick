@@ -23,6 +23,16 @@ export interface ServerConfig {
   pullRequestCooldownMs: number;
 }
 
+export type WebhookConfig = Pick<
+  ServerConfig,
+  | "githubAppId"
+  | "githubWebhookSecret"
+  | "disabled"
+  | "allowedInstallationIds"
+  | "deniedInstallationIds"
+  | "maxWebhookBodyBytes"
+>;
+
 function requiredValue(
   env: NodeJS.ProcessEnv,
   name: string,
@@ -74,6 +84,33 @@ function normalisePrivateKey(value: string): string {
     throw new Error("GITHUB_APP_PRIVATE_KEY must be a complete PEM private key.");
   }
   return `${key.trim()}\n`;
+}
+
+export function loadWebhookConfig(
+  env: NodeJS.ProcessEnv
+): WebhookConfig {
+  const missing: string[] = [];
+  const githubAppId = requiredValue(env, "GITHUB_APP_ID", missing);
+  const githubWebhookSecret = requiredValue(
+    env, "GITHUB_WEBHOOK_SECRET", missing
+  );
+
+  if (missing.length) {
+    throw new Error(
+      `Missing required environment variables: ${missing.join(", ")}.`
+    );
+  }
+
+  return {
+    githubAppId,
+    githubWebhookSecret,
+    disabled: env.DISABLED?.trim().toLowerCase() === "true",
+    allowedInstallationIds: installationIds(env, "ALLOWED_INSTALLATION_IDS"),
+    deniedInstallationIds: installationIds(env, "DENIED_INSTALLATION_IDS"),
+    maxWebhookBodyBytes: integerSetting(
+      env, "MAX_WEBHOOK_BODY_BYTES", 1_000_000, 1
+    ),
+  };
 }
 
 export function loadServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
@@ -132,7 +169,10 @@ export function loadServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
   };
 }
 
-export function installationIsAllowed(config: ServerConfig, installationId: number): boolean {
+export function installationIsAllowed(
+  config: Pick<ServerConfig, "allowedInstallationIds" | "deniedInstallationIds">,
+  installationId: number
+): boolean {
   if (config.deniedInstallationIds.includes(installationId)) return false;
   return (
     config.allowedInstallationIds.length === 0 ||

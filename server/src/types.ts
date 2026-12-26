@@ -138,7 +138,7 @@ export interface ReviewJobQueue {
 }
 
 export interface WebhookDependencies {
-  config: import("./config").ServerConfig;
+  config: import("./config").WebhookConfig;
   deliveries: DeliveryStore;
   queue: ReviewJobQueue;
   logger: ServerLogger;
