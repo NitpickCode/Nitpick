@@ -2,6 +2,9 @@ import type {
   UnscheduledJob,
   UnscheduledReviewJob,
 } from "../../server/src/types";
+import {
+  MAX_PROCESSING_ATTEMPTS,
+} from "./job-lease";
 import { hash, repositoryHash } from "./storage";
 
 const MAX_DISPATCH_BATCH_SIZE = 10;
@@ -146,6 +149,20 @@ export class D1JobOutbox {
   async dispatchPending(queue: Queue<string>): Promise<number> {
     try {
       const now = Date.now();
+      await this.db.prepare(`
+        UPDATE review_jobs
+        SET terminal_failed_at = ?, failure_code = 'attempts_exhausted',
+            processing_lease_token = NULL, processing_lease_until = NULL
+        WHERE completed_at IS NULL
+          AND terminal_failed_at IS NULL
+          AND processing_attempts >= ?
+          AND (
+            processing_lease_token IS NULL
+            OR processing_lease_until IS NULL
+            OR processing_lease_until <= ?
+          )
+      `).bind(now, MAX_PROCESSING_ATTEMPTS, now).run();
+
       const leaseToken = crypto.randomUUID();
       const claimed = await this.db.prepare(`
         UPDATE review_jobs
@@ -153,22 +170,58 @@ export class D1JobOutbox {
         WHERE job_id IN (
           SELECT job_id
           FROM review_jobs
-          WHERE dispatched_at IS NULL
-            AND completed_at IS NULL
+          WHERE completed_at IS NULL
+            AND terminal_failed_at IS NULL
             AND (lease_until IS NULL OR lease_until <= ?)
+            AND (
+              processing_lease_until IS NULL
+              OR processing_lease_until <= ?
+            )
+            AND (retry_after IS NULL OR retry_after <= ?)
+            AND (
+              dispatched_at IS NULL
+              OR dispatched_at <= ?
+              OR (
+                retry_after IS NOT NULL
+                AND retry_after <= ?
+                AND dispatched_at <= retry_after
+              )
+            )
           ORDER BY created_at, job_id
           LIMIT ?
         )
-          AND dispatched_at IS NULL
           AND completed_at IS NULL
+          AND terminal_failed_at IS NULL
           AND (lease_until IS NULL OR lease_until <= ?)
+          AND (
+            processing_lease_until IS NULL
+            OR processing_lease_until <= ?
+          )
+          AND (retry_after IS NULL OR retry_after <= ?)
+          AND (
+            dispatched_at IS NULL
+            OR dispatched_at <= ?
+            OR (
+              retry_after IS NOT NULL
+              AND retry_after <= ?
+              AND dispatched_at <= retry_after
+            )
+          )
         RETURNING job_id
       `).bind(
         leaseToken,
         now + DISPATCH_LEASE_MS,
         now,
+        now,
+        now,
+        now - DISPATCH_LEASE_MS,
+        now,
         MAX_DISPATCH_BATCH_SIZE,
-        now
+        now,
+        now,
+        now,
+        now - DISPATCH_LEASE_MS,
+        now,
       ).all<{ job_id: string }>();
 
       if (claimed.results.length === 0) return 0;
@@ -192,7 +245,8 @@ export class D1JobOutbox {
           SET dispatched_at = ?, lease_token = NULL, lease_until = NULL
           WHERE lease_token = ?
             AND job_id IN (SELECT value FROM json_each(?))
-            AND dispatched_at IS NULL
+            AND completed_at IS NULL
+            AND terminal_failed_at IS NULL
         `).bind(Date.now(), leaseToken, JSON.stringify(dispatchedIds)));
       }
       if (dispatchFailed) {
@@ -200,7 +254,8 @@ export class D1JobOutbox {
           UPDATE review_jobs
           SET lease_token = NULL, lease_until = NULL
           WHERE lease_token = ?
-            AND dispatched_at IS NULL
+            AND completed_at IS NULL
+            AND terminal_failed_at IS NULL
             AND job_id NOT IN (SELECT value FROM json_each(?))
         `).bind(leaseToken, JSON.stringify(dispatchedIds)));
       }
