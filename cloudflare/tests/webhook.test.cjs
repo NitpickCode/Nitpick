@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { createHmac } = require("node:crypto");
 const { readFileSync } = require("node:fs");
 const { resolve } = require("node:path");
+const { hash } = require("../../.test-dist/cloudflare-tests/cloudflare/src/storage.js");
 
 const worker = require("../../.test-dist/cloudflare-tests/cloudflare/src/index.js").default;
 const secret = "integration-test-secret-not-a-real-credential";
@@ -22,10 +23,15 @@ before(async () => {
     remoteBindings: false,
   });
 
-  for (const file of ["0001_initial.sql", "0002_rate_limits.sql"]) {
+  for (const file of [
+    "0001_initial.sql",
+    "0002_rate_limits.sql",
+    "0003_job_outbox.sql",
+    "0004_processing_leases.sql",
+  ]) {
     const sql = readFileSync(resolve(__dirname, "../migrations", file), "utf8");
 
-    for (const statement of sql.trim().split(/;\s*(?=CREATE\b|$)/i)) {
+    for (const statement of sql.trim().split(/;\s*(?=(?:CREATE|ALTER)\b|$)/i)) {
       if (statement.trim()) {
         await platform.env.DB.prepare(statement).run();
       }
@@ -41,7 +47,7 @@ function signed(body) {
   return `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
 }
 
-function queueMock({ failNext = false } = {}) {
+function queueMock({ failNext = false, failAt } = {}) {
   const jobs = [];
   let attempts = 0;
 
@@ -52,7 +58,7 @@ function queueMock({ failNext = false } = {}) {
     },
     async send(job) {
       attempts += 1;
-      if (failNext) {
+      if (failNext || attempts === failAt) {
         failNext = false;
         throw new Error("simulated queue failure");
       }
@@ -72,6 +78,23 @@ function pullRequestPayload() {
       name: "repo",
     },
     pull_request: { number: 12 },
+    sender: { login: "contributor", type: "User" },
+  });
+}
+
+function checkSuitePayload() {
+  return JSON.stringify({
+    action: "completed",
+    installation: { id: 456 },
+    repository: {
+      id: 789,
+      full_name: "example/repo",
+      owner: { login: "example" },
+      name: "repo",
+    },
+    check_suite: {
+      pull_requests: [{ number: 12 }, { number: 13 }],
+    },
     sender: { login: "contributor", type: "User" },
   });
 }
@@ -162,7 +185,11 @@ test("valid pull request webhook queues one job", async () => {
 
   assert.equal(response.status, 202);
   assert.equal(queue.jobs.length, 1);
-  assert.deepEqual(queue.jobs[0], {
+  assert.match(queue.jobs[0], /^[a-f0-9]{64}$/);
+  const stored = await platform.env.DB.prepare(`
+    SELECT job_id, payload_json FROM review_jobs WHERE job_id = ?
+  `).bind(queue.jobs[0]).first();
+  assert.deepEqual(JSON.parse(stored.payload_json), {
     kind: "review",
     deliveryId: "pull-request-delivery",
     installationId: 456,
@@ -173,6 +200,7 @@ test("valid pull request webhook queues one job", async () => {
     trigger: "pull_request",
     generation: 1,
   });
+  assert.ok(stored.job_id);
 });
 
 test("duplicate delivery does not queue another job", async () => {
@@ -191,6 +219,32 @@ test("duplicate delivery does not queue another job", async () => {
   assert.equal(first.response.status, 202);
   assert.equal(duplicate.response.status, 202);
   assert.equal(queue.jobs.length, 1);
+});
+
+test("concurrent duplicate webhooks schedule and dispatch once", async () => {
+  const body = pullRequestPayload();
+  const queue = queueMock();
+  const request = {
+    body,
+    deliveryId: "concurrent-webhook",
+    signature: signed(body),
+    queue,
+  };
+
+  const results = await Promise.all([
+    sendWebhook(request),
+    sendWebhook(request),
+  ]);
+
+  assert.deepEqual(results.map(({ response }) => response.status), [202, 202]);
+  assert.equal(queue.jobs.length, 1);
+  const deliveryHash = await hash(request.deliveryId);
+  assert.equal(
+    await platform.env.DB.prepare(`
+      SELECT count(*) AS count FROM review_jobs WHERE delivery_hash = ?
+    `).bind(deliveryHash).first("count"),
+    1
+  );
 });
 
 test("oversized webhook returns 413", async () => {
@@ -234,4 +288,59 @@ test("queue failure returns 503 and allows the delivery to be retried", async ()
   assert.equal(retried.response.status, 202);
   assert.equal(queue.attempts, 2);
   assert.equal(queue.jobs.length, 1);
+});
+
+test("partial dispatch failure retains pending jobs for scheduled recovery", async () => {
+  const body = checkSuitePayload();
+  const queue = queueMock({ failAt: 2 });
+  const deliveryId = "partial-dispatch";
+  const failed = await sendWebhook({
+    body,
+    deliveryId,
+    event: "check_suite",
+    signature: signed(body),
+    queue,
+  });
+
+  assert.equal(failed.response.status, 503);
+  assert.equal(queue.jobs.length, 1);
+
+  const deliveryHash = await hash(deliveryId);
+  assert.equal(
+    await platform.env.DB.prepare(`
+      SELECT count(*) AS count
+      FROM webhook_deliveries
+      WHERE delivery_hash = ?
+    `).bind(deliveryHash).first("count"),
+    1
+  );
+  const rowsBeforeRecovery = await platform.env.DB.prepare(`
+    SELECT job_id, dispatched_at
+    FROM review_jobs
+    WHERE delivery_hash = ?
+    ORDER BY job_id
+  `).bind(deliveryHash).all();
+  assert.equal(rowsBeforeRecovery.results.length, 2);
+  assert.equal(
+    rowsBeforeRecovery.results.filter((row) => row.dispatched_at !== null).length,
+    1
+  );
+
+  await worker.scheduled({}, {
+    ...platform.env,
+    ...baseEnv,
+    REVIEW_QUEUE: queue,
+  });
+
+  assert.equal(queue.jobs.length, 2);
+  assert.notEqual(queue.jobs[0], queue.jobs[1]);
+  const rowsAfterRecovery = await platform.env.DB.prepare(`
+    SELECT dispatched_at
+    FROM review_jobs
+    WHERE delivery_hash = ?
+  `).bind(deliveryHash).all();
+  assert.equal(
+    rowsAfterRecovery.results.filter((row) => row.dispatched_at !== null).length,
+    2
+  );
 });

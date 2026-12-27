@@ -1,8 +1,6 @@
 import type {
   DeliveryStore,
-  ReviewJobQueue,
   ReviewJob,
-  ServerJob,
 } from "../../server/src/types";
 
 export async function hash(value: string): Promise<string> {
@@ -21,11 +19,8 @@ export function repositoryHash(
   return hash(`${owner.toLowerCase()}/${repo.toLowerCase()}`);
 }
 
-export class D1StorageAdapter implements DeliveryStore, ReviewJobQueue {
-  constructor(
-    private readonly db: D1Database,
-    private readonly queue: Queue<ServerJob>
-  ) {}
+export class D1StorageAdapter implements DeliveryStore {
+  constructor(private readonly db: D1Database) {}
 
   async claimDelivery(deliveryId: string): Promise<boolean> {
     const result = await this.db.prepare(`
@@ -104,9 +99,5 @@ export class D1StorageAdapter implements DeliveryStore, ReviewJobQueue {
 
   async removeInstallation(installationId: number): Promise<void> {
     await this.setInstallationEnabled(installationId, false);
-  }
-
-  async enqueue(job: ServerJob): Promise<void> {
-    await this.queue.send(job);
   }
 }

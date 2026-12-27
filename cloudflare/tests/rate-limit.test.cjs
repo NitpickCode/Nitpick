@@ -30,7 +30,7 @@ before(async () => {
     );
 
     // Preserve the complete multi-statement SQL trigger.
-    for (const statement of sql.trim().split(/;\s*(?=CREATE\b|$)/i)) {
+    for (const statement of sql.trim().split(/;\s*(?=(?:CREATE|ALTER)\b|$)/i)) {
       if (statement.trim()) {
         await db.prepare(statement).run();
       }

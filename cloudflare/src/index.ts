@@ -1,11 +1,12 @@
 import { loadWebhookConfig } from "../../server/src/config";
 import { handleWebhook } from "../../server/src/webhook";
-import type { ServerJob, ServerLogger } from "../../server/src/types";
+import type { ServerLogger } from "../../server/src/types";
+import { D1JobOutbox } from "./outbox";
 import { D1StorageAdapter } from "./storage";
 
 interface Env {
   DB: D1Database;
-  REVIEW_QUEUE: Queue<ServerJob>;
+  REVIEW_QUEUE: Queue<string>;
   GITHUB_APP_ID: string;
   GITHUB_WEBHOOK_SECRET: string;
   DISABLED?: string;
@@ -58,12 +59,17 @@ export default {
         MAX_WEBHOOK_BODY_BYTES: env.MAX_WEBHOOK_BODY_BYTES,
       });
 
-      const storage = new D1StorageAdapter(env.DB, env.REVIEW_QUEUE);
+      const storage = new D1StorageAdapter(env.DB);
+      const outbox = new D1JobOutbox(env.DB);
 
       const result = await handleWebhook(request, {
         config,
         deliveries: storage,
-        queue: storage,
+        durableJobs: {
+          scheduleDelivery: (deliveryId, jobs) =>
+            outbox.scheduleDelivery(deliveryId, jobs),
+          dispatchPending: () => outbox.dispatchPending(env.REVIEW_QUEUE),
+        },
         logger,
       });
 
@@ -78,6 +84,21 @@ export default {
         { message: "Webhook service unavailable." },
         { status: 503 }
       );
+    }
+  },
+
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env
+  ): Promise<void> {
+    try {
+      const outbox = new D1JobOutbox(env.DB);
+      await outbox.dispatchPending(env.REVIEW_QUEUE);
+    } catch {
+      logger.error("webhook_enqueue_failed", {
+        outcome: "failed",
+        errorCode: "webhook_enqueue_failed",
+      });
     }
   },
 } satisfies ExportedHandler<Env>;

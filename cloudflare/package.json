@@ -8,7 +8,7 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "db:migrate:local": "wrangler d1 migrations apply nitpick-data --local",
-    "test": "tsc -p tsconfig.test.json && node --test tests/rate-limit.test.cjs tests/webhook.test.cjs"
+    "test": "tsc -p tsconfig.test.json && node --test tests/rate-limit.test.cjs tests/webhook.test.cjs tests/outbox.test.cjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261223.1",
