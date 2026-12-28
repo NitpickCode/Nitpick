@@ -18,14 +18,14 @@ function successResponse() {
   );
 }
 
-async function reviewPayload(payload) {
+async function reviewContent(content) {
   const originalFetch = global.fetch;
   global.fetch = async () =>
     new Response(
       JSON.stringify({
         choices: [{
           message: {
-            content: JSON.stringify(payload),
+            content,
           },
         }],
       }),
@@ -41,6 +41,8 @@ async function reviewPayload(payload) {
     global.fetch = originalFetch;
   }
 }
+
+const reviewPayload = (payload) => reviewContent(JSON.stringify(payload));
 
 const genericIncompleteSummary = "Nitpick could not parse the model's response.";
 const validFinding = {
@@ -145,6 +147,41 @@ test("invalid findings are discarded while valid findings are preserved", async 
   assert.deepEqual(outcome.result.findings, [validFinding]);
   assert.equal(JSON.stringify(outcome).includes(canary), false);
   assert.equal(JSON.stringify(outcome).includes("Invalid line"), false);
+});
+
+const fence = "```";
+const fenced = (text, language = "json") => `${fence}${language}\n${text}\n${fence}`;
+const cleanReview = JSON.stringify({ summary: "Clean.", findings: [] });
+const reviewSuggesting = (suggestion) =>
+  JSON.stringify({ summary: "Reviewed.", findings: [{ ...validFinding, suggestion }] });
+
+for (const [name, wrap] of [
+  ["a plain reply", (json) => json],
+  ["a fenced reply", (json) => fenced(json)],
+  ["a fenced reply with text around it", (json) => `Here:\n${fenced(json)}\nSee {total}.`],
+]) {
+  test(`${name} keeps a finding whose suggestion has a code block`, async () => {
+    const suggestion = `Use:\n${fenced("if (ok) { total = 0; }", "js")}`;
+    const outcome = await reviewContent(wrap(reviewSuggesting(suggestion)));
+
+    assert.equal(outcome.parsed, true);
+    assert.deepEqual(outcome.result.findings, [{ ...validFinding, suggestion }]);
+  });
+}
+
+test("a review quoted in a suggestion never replaces the real one", async () => {
+  const reply = reviewSuggesting(`Return:\n${fenced(cleanReview)}`);
+
+  const outcome = await reviewContent(reply);
+  assert.equal(outcome.parsed, true);
+  assert.equal(outcome.result.findings.length, 1);
+
+  // Cut off after the quoted review, with and without a fence around the reply.
+  const cut = reply.slice(0, reply.lastIndexOf(fence) + fence.length);
+  for (const broken of [cut, `${fence}json\n${cut}`, `Here: ${cut}`]) {
+    const incomplete = await reviewContent(broken);
+    assert.equal(incomplete.parsed, false);
+  }
 });
 
 test("review call retries transient provider errors", async () => {
