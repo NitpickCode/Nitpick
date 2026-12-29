@@ -115,14 +115,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function extractJson(raw: string): string {
-  let text = raw.trim();
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced) text = fenced[1].trim();
+function outerObject(text: string): string {
   const first = text.indexOf("{");
   const last = text.lastIndexOf("}");
-  if (first >= 0 && last > first) text = text.slice(first, last + 1);
-  return text.trim();
+  return first >= 0 && last > first ? text.slice(first, last + 1) : text;
+}
+
+function extractJson(raw: string): string {
+  const whole = outerObject(raw);
+  try {
+    JSON.parse(whole);
+    return whole;
+  } catch {
+    // Text after a fenced reply may contain a "}". Only a fence that opens before
+    // the JSON wraps it: a later one is code quoted inside a finding.
+    const open = raw.indexOf("```");
+    const close = raw.lastIndexOf("```");
+    const wrapped = open >= 0 && open < raw.indexOf("{") && close > open;
+    return wrapped ? outerObject(raw.slice(open + 3, close)) : whole;
+  }
 }
 
 function parseResult(
