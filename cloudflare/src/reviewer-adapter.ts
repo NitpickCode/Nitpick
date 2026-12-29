@@ -2,6 +2,7 @@ import type { ReviewJobReviewer } from "./queue-consumer";
 import { PROCESSING_LEASE_MS } from "./job-lease";
 
 const REQUEST_TIMEOUT_MS = 4 * 60 * 1000;
+const HEALTH_TIMEOUT_MS = 5_000;
 const LEASE_RENEWAL_INTERVAL_MS = PROCESSING_LEASE_MS / 3;
 const MAX_RESPONSE_BYTES = 4096;
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
@@ -13,6 +14,7 @@ export interface CloudflareReviewerConfig {
 
 function reviewerConfiguration(config: CloudflareReviewerConfig): {
   endpoint: URL;
+  healthEndpoint: URL;
   sharedSecret: string;
 } {
   if (
@@ -46,8 +48,57 @@ function reviewerConfiguration(config: CloudflareReviewerConfig): {
 
   return {
     endpoint: new URL("/review", baseUrl),
+    healthEndpoint: new URL("/health", baseUrl),
     sharedSecret: config.REVIEWER_SHARED_SECRET,
   };
+}
+
+export async function isCloudflareReviewerReachable(
+  config: CloudflareReviewerConfig
+): Promise<boolean> {
+  let healthEndpoint: URL;
+  try {
+    healthEndpoint = reviewerConfiguration(config).healthEndpoint;
+  } catch {
+    return false;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
+  let response: Response | undefined;
+  try {
+    response = await fetch(healthEndpoint, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      return false;
+    }
+
+    const result = await readResponseJson(response);
+    return (
+      !controller.signal.aborted &&
+      typeof result === "object" &&
+      result !== null &&
+      !Array.isArray(result) &&
+      (result as Record<string, unknown>).status === "ok"
+    );
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+    if (response) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // The body may already be consumed or cancelled.
+      }
+    }
+  }
 }
 
 async function readResponseJson(response: Response): Promise<unknown> {

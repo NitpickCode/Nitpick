@@ -147,4 +147,5 @@ export interface WebhookDependencies {
   };
   logger: ServerLogger;
   initializeStorage?: () => Promise<void>;
+  isReviewerReady?: () => Promise<boolean>;
 }

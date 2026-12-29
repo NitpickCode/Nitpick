@@ -14,11 +14,13 @@ const {
 } = require("../../.test-dist/cloudflare-tests/cloudflare/src/queue-consumer.js");
 const {
   createCloudflareReviewer,
+  isCloudflareReviewerReachable,
 } = require("../../.test-dist/cloudflare-tests/cloudflare/src/reviewer-adapter.js");
 const {
   PROCESSING_LEASE_MS,
 } = require("../../.test-dist/cloudflare-tests/cloudflare/src/job-lease.js");
 const { hash } = require("../../.test-dist/cloudflare-tests/cloudflare/src/storage.js");
+const worker = require("../../.test-dist/cloudflare-tests/cloudflare/src/index.js").default;
 
 let platform;
 let db;
@@ -135,6 +137,67 @@ function consumeWithReviewer(item, reviewer) {
     { DB: db }
   );
 }
+
+test("queue pause defers jobs before claiming leases while disabled or reviewer is unavailable", async () => {
+  const pausedEnvironments = [
+    { DISABLED: "true" },
+    { DISABLED: "false", REVIEWER_URL: undefined },
+  ];
+  for (const [index, env] of pausedEnvironments.entries()) {
+    const jobId = await createJob(`consumer-paused-${index}`);
+    const item = message(jobId);
+    await worker.queue({ messages: [item] }, { DB: db, ...env });
+
+    assert.deepEqual(item.retryOptions, { delaySeconds: 60 });
+    assert.equal(item.acknowledged, false);
+    const state = await jobState(jobId);
+    assert.equal(state.processing_attempts, 0);
+    assert.equal(state.processing_lease_until, null);
+  }
+});
+
+test("reviewer readiness uses a bounded, redirect-free health request", async () => {
+  await withMockReviewer((request, response) => {
+    assert.equal(request.method, "GET");
+    assert.equal(request.url, "/health");
+    assert.equal(request.headers.authorization, undefined);
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ status: "ok" }));
+  }, async (url) => {
+    assert.equal(
+      await isCloudflareReviewerReachable({
+        REVIEWER_URL: url,
+        REVIEWER_SHARED_SECRET: "readiness-test-secret",
+      }),
+      true
+    );
+  });
+
+  let redirectedRequests = 0;
+  let redirectTarget;
+  await withMockReviewer((request, response) => {
+    if (request.url === "/target") {
+      redirectedRequests += 1;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    response.writeHead(302, { location: redirectTarget });
+    response.end();
+  }, async (url) => {
+    redirectTarget = `${new URL(url).origin}/target`;
+    assert.equal(
+      await isCloudflareReviewerReachable({
+        REVIEWER_URL: url,
+        REVIEWER_SHARED_SECRET: "readiness-test-secret",
+      }),
+      false
+    );
+    assert.equal(redirectedRequests, 0);
+  });
+
+  assert.equal(await isCloudflareReviewerReachable({}), false);
+});
 
 function deferred() {
   let resolve;

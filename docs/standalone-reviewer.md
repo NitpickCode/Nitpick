@@ -1,5 +1,9 @@
 # Standalone reviewer
 
+See [Cloudflare and standalone reviewer deployment](cloudflare-deployment.md)
+for the complete environment-variable inventory, local validation, deployment
+order, readiness checks, monitoring, and rollback procedure.
+
 The standalone Node.js reviewer receives Cloudflare queue-worker requests at
 `POST /review` and uses the Cloudflare state API for authoritative jobs,
 generation checks, installation status, and rate-limit reservations. Build and

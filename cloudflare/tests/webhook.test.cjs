@@ -2,6 +2,8 @@ const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHmac } = require("node:crypto");
 const { readFileSync } = require("node:fs");
+const { createServer } = require("node:http");
+const { once } = require("node:events");
 const { resolve } = require("node:path");
 const { hash } = require("../../.test-dist/cloudflare-tests/cloudflare/src/storage.js");
 const {
@@ -22,9 +24,11 @@ const secret = "integration-test-secret-not-a-real-credential";
 const baseEnv = {
   GITHUB_APP_ID: "123",
   GITHUB_WEBHOOK_SECRET: secret,
+  REVIEWER_SHARED_SECRET: "integration-reviewer-secret",
 };
 
 let platform;
+let reviewerServer;
 let nextInstallationId = 912000;
 
 before(async () => {
@@ -52,9 +56,21 @@ before(async () => {
       }
     }
   }
+
+  reviewerServer = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ status: "ok" }));
+  });
+  reviewerServer.listen(0, "127.0.0.1");
+  await once(reviewerServer, "listening");
+  baseEnv.REVIEWER_URL = `http://127.0.0.1:${reviewerServer.address().port}`;
 });
 
 after(async () => {
+  if (reviewerServer) {
+    reviewerServer.close();
+    await once(reviewerServer, "close");
+  }
   await platform?.dispose();
 });
 
@@ -890,21 +906,26 @@ test("kill switch prevents queueing", async () => {
   assert.equal(queue.jobs.length, 0);
 });
 
-test("queue failure returns 503 and allows the delivery to be retried", async () => {
+test("durable scheduling acknowledges queue failure for scheduled recovery", async () => {
   const body = pullRequestPayload();
   const queue = queueMock({ failNext: true });
-  const request = {
+  const result = await sendWebhook({
     body,
     deliveryId: "retry-delivery",
     signature: signed(body),
     queue,
-  };
+  });
 
-  const failed = await sendWebhook(request);
-  const retried = await sendWebhook(request);
+  assert.equal(result.response.status, 202);
+  assert.equal(queue.attempts, 1);
+  assert.equal(queue.jobs.length, 0);
 
-  assert.equal(failed.response.status, 503);
-  assert.equal(retried.response.status, 202);
+  await worker.scheduled({}, {
+    ...platform.env,
+    ...baseEnv,
+    REVIEW_QUEUE: queue,
+  });
+
   assert.equal(queue.attempts, 2);
   assert.equal(queue.jobs.length, 1);
 });
@@ -913,7 +934,7 @@ test("partial dispatch failure retains pending jobs for scheduled recovery", asy
   const body = checkSuitePayload();
   const queue = queueMock({ failAt: 2 });
   const deliveryId = "partial-dispatch";
-  const failed = await sendWebhook({
+  const accepted = await sendWebhook({
     body,
     deliveryId,
     event: "check_suite",
@@ -921,7 +942,7 @@ test("partial dispatch failure retains pending jobs for scheduled recovery", asy
     queue,
   });
 
-  assert.equal(failed.response.status, 503);
+  assert.equal(accepted.response.status, 202);
   assert.equal(queue.jobs.length, 1);
 
   const deliveryHash = await hash(deliveryId);
@@ -962,4 +983,68 @@ test("partial dispatch failure retains pending jobs for scheduled recovery", asy
     rowsAfterRecovery.results.filter((row) => row.dispatched_at !== null).length,
     2
   );
+});
+
+test("reviewer readiness gates webhook scheduling and scheduled recovery", async () => {
+  const unavailableBody = pullRequestPayload();
+  const unavailableQueue = queueMock();
+  const unavailableDeliveryId = "reviewer-not-ready-webhook";
+  const unavailableWebhook = await sendWebhook({
+    body: unavailableBody,
+    deliveryId: unavailableDeliveryId,
+    signature: signed(unavailableBody),
+    env: { REVIEWER_URL: undefined },
+    queue: unavailableQueue,
+  });
+  assert.equal(unavailableWebhook.response.status, 202);
+  assert.equal(unavailableQueue.attempts, 0);
+
+  const deliveryHash = await hash(unavailableDeliveryId);
+  const scheduledJobs = await platform.env.DB.prepare(`
+    SELECT count(*) AS count
+    FROM review_jobs
+    WHERE delivery_hash = ? AND dispatched_at IS NULL
+  `).bind(deliveryHash).first("count");
+  assert.equal(scheduledJobs, 1);
+
+  const queue = queueMock();
+  await worker.scheduled({}, {
+    ...platform.env,
+    ...baseEnv,
+    REVIEWER_URL: undefined,
+    REVIEW_QUEUE: queue,
+  });
+  assert.equal(queue.attempts, 0);
+
+  await worker.scheduled({}, {
+    ...platform.env,
+    ...baseEnv,
+    REVIEW_QUEUE: queue,
+  });
+  assert.equal(queue.attempts, 1);
+  assert.equal(queue.jobs.length, 1);
+
+  const dispatched = await platform.env.DB.prepare(`
+    SELECT count(*) AS count
+    FROM review_jobs
+    WHERE delivery_hash = ? AND dispatched_at IS NOT NULL
+  `).bind(deliveryHash).first("count");
+  assert.equal(dispatched, 1);
+});
+
+test("worker readiness reports whether the reviewer health endpoint is reachable", async () => {
+  const ready = await worker.fetch(new Request("https://worker.test/ready"), {
+    ...platform.env,
+    ...baseEnv,
+  });
+  assert.equal(ready.status, 200);
+  assert.deepEqual(await ready.json(), { status: "ready" });
+
+  const unavailable = await worker.fetch(
+    new Request("https://worker.test/ready"),
+    { ...platform.env, ...baseEnv, REVIEWER_URL: undefined }
+  );
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await unavailable.json(), { status: "not_ready" });
 });

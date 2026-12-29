@@ -111,7 +111,27 @@ export async function handleWebhook(
         deliveryId,
         jobs
       );
-      await dependencies.durableJobs.dispatchPending();
+      let reviewerReady = true;
+      try {
+        reviewerReady =
+          (await dependencies.isReviewerReady?.()) ?? true;
+      } catch {
+        reviewerReady = false;
+      }
+
+      if (reviewerReady) {
+        try {
+          await dependencies.durableJobs.dispatchPending();
+        } catch {
+          logger.error("webhook_enqueue_failed", {
+            deliveryId,
+            ...(safeEventType ? { eventType: safeEventType } : {}),
+            installationId,
+            outcome: "failed",
+            errorCode: "webhook_enqueue_failed",
+          });
+        }
+      }
 
       if (!scheduled) {
         logger.info("webhook_duplicate", {

@@ -36,16 +36,32 @@ export interface QueueConsumerDependencies {
 }
 
 export function createQueueConsumer(
-  reviewer: ReviewJobReviewer
+  reviewer: ReviewJobReviewer,
+  isReady: () => Promise<boolean> = async () => true
 ): (
   batch: MessageBatch<unknown>,
   env: { DB: D1Database }
 ) => Promise<void> {
-  return (batch, env) =>
-    consumeQueueBatch(batch, {
+  return async (batch, env) => {
+    let ready = false;
+    try {
+      ready = await isReady();
+    } catch {
+      ready = false;
+    }
+
+    if (!ready) {
+      for (const message of batch.messages) {
+        message.retry({ delaySeconds: BUSY_RETRY_DELAY_SECONDS });
+      }
+      return;
+    }
+
+    await consumeQueueBatch(batch, {
       leases: new D1JobLeaseStore(env.DB),
       reviewer,
     });
+  };
 }
 
 function retryDelaySeconds(retryAfter: number): number {

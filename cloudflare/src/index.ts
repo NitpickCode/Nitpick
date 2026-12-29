@@ -3,7 +3,10 @@ import { handleWebhook } from "../../server/src/webhook";
 import type { ServerLogger } from "../../server/src/types";
 import { D1JobOutbox } from "./outbox";
 import { createQueueConsumer } from "./queue-consumer";
-import { createCloudflareReviewer } from "./reviewer-adapter";
+import {
+  createCloudflareReviewer,
+  isCloudflareReviewerReachable,
+} from "./reviewer-adapter";
 import { handleReviewerStateApi } from "./state-api";
 import { D1StorageAdapter } from "./storage";
 
@@ -39,12 +42,33 @@ const logger: ServerLogger = {
   },
 };
 
+function reviewerConfig(env: Env) {
+  return {
+    REVIEWER_URL: env.REVIEWER_URL,
+    REVIEWER_SHARED_SECRET: env.REVIEWER_SHARED_SECRET,
+  };
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname === "/health" && request.method === "GET") {
-      return Response.json({ status: "ok" });
+      return Response.json(
+        { status: "ok" },
+        { headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    if (url.pathname === "/ready" && request.method === "GET") {
+      const ready = await isCloudflareReviewerReachable(reviewerConfig(env));
+      return Response.json(
+        { status: ready ? "ready" : "not_ready" },
+        {
+          status: ready ? 200 : 503,
+          headers: { "Cache-Control": "no-store" },
+        }
+      );
     }
 
     if (url.pathname.startsWith("/internal/")) {
@@ -87,6 +111,8 @@ export default {
             outbox.scheduleDelivery(deliveryId, jobs),
           dispatchPending: () => outbox.dispatchPending(env.REVIEW_QUEUE),
         },
+        isReviewerReady: () =>
+          isCloudflareReviewerReachable(reviewerConfig(env)),
         logger,
       });
 
@@ -108,6 +134,12 @@ export default {
     _controller: ScheduledController,
     env: Env
   ): Promise<void> {
+    if (env.DISABLED?.trim().toLowerCase() === "true") return;
+    if (!(await isCloudflareReviewerReachable(reviewerConfig(env)))) {
+      console.warn("reviewer_unavailable_recovery_paused");
+      return;
+    }
+
     try {
       const outbox = new D1JobOutbox(env.DB);
       await outbox.dispatchPending(env.REVIEW_QUEUE);
@@ -123,9 +155,12 @@ export default {
     batch: MessageBatch<unknown>,
     env: Env
   ): Promise<void> {
-    await createQueueConsumer(createCloudflareReviewer({
-      REVIEWER_URL: env.REVIEWER_URL,
-      REVIEWER_SHARED_SECRET: env.REVIEWER_SHARED_SECRET,
-    }))(batch, env);
+    const processBatch = createQueueConsumer(
+      createCloudflareReviewer(reviewerConfig(env)),
+      async () =>
+        env.DISABLED?.trim().toLowerCase() !== "true" &&
+        await isCloudflareReviewerReachable(reviewerConfig(env))
+    );
+    await processBatch(batch, env);
   },
 } satisfies ExportedHandler<Env>;
