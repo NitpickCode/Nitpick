@@ -71,6 +71,7 @@ export class D1RateLimiter implements RateLimitService {
       const result = owned
         ? await this.db.prepare(`
             INSERT INTO rate_limit_reservations (
+              durable_job_id,
               reservation_id,
               installation_id,
               repository_hash,
@@ -83,6 +84,7 @@ export class D1RateLimiter implements RateLimitService {
               bypass_cooldown
             )
             SELECT ?,
+              ?,
               CAST(json_extract(j.payload_json, '$.installationId') AS INTEGER),
               ?,
               CAST(json_extract(j.payload_json, '$.pullNumber') AS INTEGER),
@@ -98,7 +100,14 @@ export class D1RateLimiter implements RateLimitService {
               AND json_extract(j.payload_json, '$.repo') = ?
               AND json_extract(j.payload_json, '$.installationId') = ?
               AND json_extract(j.payload_json, '$.pullNumber') = ?
+              AND NOT EXISTS (
+                SELECT 1
+                FROM rate_limit_reservations AS existing
+                WHERE existing.durable_job_id = ?
+              )
+            ON CONFLICT(durable_job_id) DO NOTHING
           `).bind(
+            owned.jobId,
             reservationId,
             repository,
             day,
@@ -113,7 +122,8 @@ export class D1RateLimiter implements RateLimitService {
             owned.job.owner,
             owned.job.repo,
             owned.job.installationId,
-            owned.job.pullNumber
+            owned.job.pullNumber,
+            owned.jobId
           ).run()
         : await this.db.prepare(`
             INSERT INTO rate_limit_reservations (
@@ -131,7 +141,42 @@ export class D1RateLimiter implements RateLimitService {
           `).bind(...params).run();
 
       if (owned && result.meta.changes === 0) {
-        return { authorized: false, decision: { allowed: false } };
+        const existing = await this.db.prepare(`
+          SELECT 1 AS found
+          FROM rate_limit_reservations AS r
+          JOIN review_jobs AS j ON j.job_id = r.durable_job_id
+          WHERE r.durable_job_id = ?
+            AND r.installation_id =
+                CAST(json_extract(j.payload_json, '$.installationId') AS INTEGER)
+            AND r.repository_hash = ?
+            AND r.pull_number =
+                CAST(json_extract(j.payload_json, '$.pullNumber') AS INTEGER)
+            AND r.bypass_cooldown = ?
+            AND j.processing_lease_token = ?
+            AND j.processing_lease_until > ?
+            AND j.completed_at IS NULL
+            AND j.terminal_failed_at IS NULL
+            AND json_extract(j.payload_json, '$.kind') = 'review'
+            AND json_extract(j.payload_json, '$.owner') = ?
+            AND json_extract(j.payload_json, '$.repo') = ?
+            AND json_extract(j.payload_json, '$.installationId') = ?
+            AND json_extract(j.payload_json, '$.pullNumber') = ?
+          LIMIT 1
+        `).bind(
+          owned.jobId,
+          repository,
+          request.bypassCooldown ? 1 : 0,
+          owned.token,
+          Date.now(),
+          owned.job.owner,
+          owned.job.repo,
+          owned.job.installationId,
+          owned.job.pullNumber
+        ).first<{ found: number }>();
+
+        return existing
+          ? { authorized: true, decision: { allowed: true } }
+          : { authorized: false, decision: { allowed: false } };
       }
 
       return { authorized: true, decision: { allowed: true } };

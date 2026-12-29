@@ -13,6 +13,9 @@ const {
 const {
   D1StorageAdapter,
 } = require("../../.test-dist/cloudflare-tests/cloudflare/src/storage.js");
+const {
+  D1RateLimiter,
+} = require("../../.test-dist/cloudflare-tests/cloudflare/src/rate-limit.js");
 
 const worker = require("../../.test-dist/cloudflare-tests/cloudflare/src/index.js").default;
 const secret = "integration-test-secret-not-a-real-credential";
@@ -39,6 +42,7 @@ before(async () => {
     "0003_job_outbox.sql",
     "0004_processing_leases.sql",
     "0005_processing_retries.sql",
+    "0006_idempotent_rate_limit_reservations.sql",
   ]) {
     const sql = readFileSync(resolve(__dirname, "../migrations", file), "utf8");
 
@@ -141,12 +145,21 @@ async function sendWebhook({
   return { response, queue };
 }
 
-async function createAuthorizedJob(deliveryId, trigger = "pull_request") {
+async function createAuthorizedJob(
+  deliveryId,
+  trigger = "pull_request",
+  repositoryIdentity = {}
+) {
   const payload = JSON.parse(
     trigger === "check_suite" ? checkSuitePayload() : pullRequestPayload()
   );
-  payload.repository.owner.login = `owner-${deliveryId}`;
-  payload.repository.name = `repo-${deliveryId}`;
+  if (repositoryIdentity.installationId !== undefined) {
+    payload.installation.id = repositoryIdentity.installationId;
+  }
+  payload.repository.owner.login =
+    repositoryIdentity.owner ?? `owner-${deliveryId}`;
+  payload.repository.name =
+    repositoryIdentity.repo ?? `repo-${deliveryId}`;
   payload.repository.full_name =
     `${payload.repository.owner.login}/${payload.repository.name}`;
   const body = JSON.stringify(payload);
@@ -583,10 +596,7 @@ test("state API preserves review cooldown and records limits atomically", async 
     operation: "check_and_record_rate_limit",
   });
   assert.deepEqual(await repeated.json(), {
-    decision: {
-      allowed: false,
-      reason: "Nitpick is within the per-PR review cooldown.",
-    },
+    decision: { allowed: true },
   });
 
   await platform.env.DB.prepare(`
@@ -596,6 +606,99 @@ test("state API preserves review cooldown and records limits atomically", async 
     operation: "check_and_record_rate_limit",
   });
   assert.equal(rejected.status, 409);
+});
+
+test("failed durable reviews reuse their rate reservation on retry within cooldown", async () => {
+  const identity = { installationId: nextInstallationId++ };
+  const created = await createAuthorizedJob(
+    "state-rate-limit-retry",
+    "pull_request",
+    identity
+  );
+  const limiter = new D1RateLimiter(platform.env.DB, {
+    installationDailyReviewCap: 1,
+    repositoryDailyReviewCap: 1,
+    pullRequestCooldownMs: 60 * 60 * 1000,
+  });
+  const initial = await limiter.checkAndRecordForOwnedJob(
+    created.jobId,
+    created.leaseToken,
+    created.job
+  );
+  assert.deepEqual(initial, {
+    authorized: true,
+    decision: { allowed: true },
+  });
+
+  const failed = await new D1JobLeaseStore(platform.env.DB).recordFailure(
+    created.jobId,
+    created.leaseToken,
+    1,
+    "review_failed"
+  );
+  assert.equal(failed.status, "retry");
+
+  const staleReuse = await limiter.checkAndRecordForOwnedJob(
+    created.jobId,
+    created.leaseToken,
+    created.job
+  );
+  assert.equal(staleReuse.authorized, false);
+
+  await platform.env.DB.prepare(`
+    UPDATE review_jobs SET retry_after = 0 WHERE job_id = ?
+  `).bind(created.jobId).run();
+  const retry = await new D1JobLeaseStore(platform.env.DB).claim(created.jobId);
+  assert.equal(retry.status, "acquired");
+  if (retry.status !== "acquired") throw new Error("Could not claim review retry.");
+  assert.equal(retry.attempts, 2);
+
+  const repeated = await limiter.checkAndRecordForOwnedJob(
+    created.jobId,
+    retry.token,
+    retry.job
+  );
+  assert.deepEqual(repeated, {
+    authorized: true,
+    decision: { allowed: true },
+  });
+  const retryResponse = await callState(
+    { jobId: created.jobId, leaseToken: retry.token },
+    { operation: "check_and_record_rate_limit" }
+  );
+  assert.deepEqual(await retryResponse.json(), {
+    decision: { allowed: true },
+  });
+  assert.equal(
+    await platform.env.DB.prepare(`
+      SELECT count(*) AS count
+      FROM rate_limit_reservations
+      WHERE durable_job_id = ?
+    `).bind(created.jobId).first("count"),
+    1
+  );
+  assert.equal(
+    await new D1JobLeaseStore(platform.env.DB).complete(created.jobId, retry.token),
+    true
+  );
+
+  const distinct = await createAuthorizedJob(
+    "state-rate-limit-distinct-job",
+    "pull_request",
+    {
+      ...identity,
+      owner: created.job.owner,
+      repo: created.job.repo,
+    }
+  );
+  const distinctResult = await limiter.checkAndRecordForOwnedJob(
+    distinct.jobId,
+    distinct.leaseToken,
+    distinct.job
+  );
+  assert.equal(distinctResult.authorized, true);
+  assert.equal(distinctResult.decision.allowed, false);
+  assert.match(distinctResult.decision.reason, /cooldown/);
 });
 
 test("cooldown bypass eligibility comes from the authoritative review trigger", async () => {
@@ -621,12 +724,7 @@ test("cooldown bypass eligibility comes from the authoritative review trigger", 
     await (await callState(regularOwnership, {
       operation: "check_and_record_rate_limit",
     })).json(),
-    {
-      decision: {
-        allowed: false,
-        reason: "Nitpick is within the per-PR review cooldown.",
-      },
-    }
+    { decision: { allowed: true } }
   );
 
   const ci = await createAuthorizedJob("state-cooldown-bypass-allowed", "check_suite");

@@ -23,6 +23,7 @@ before(async () => {
   for (const file of [
     "0001_initial.sql",
     "0002_rate_limits.sql",
+    "0006_idempotent_rate_limit_reservations.sql",
   ]) {
     const sql = readFileSync(
       resolve(__dirname, "../migrations", file),

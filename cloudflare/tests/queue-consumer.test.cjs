@@ -43,6 +43,7 @@ before(async () => {
     "0003_job_outbox.sql",
     "0004_processing_leases.sql",
     "0005_processing_retries.sql",
+    "0006_idempotent_rate_limit_reservations.sql",
   ]) {
     const sql = readFileSync(
       resolve(__dirname, "../migrations", file),

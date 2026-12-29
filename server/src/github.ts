@@ -91,8 +91,9 @@ export class OctokitGitHubApi implements GitHubApi {
   private constructor(private readonly octokit: Octokit) {}
 
   static async forInstallation(
-    config: ServerConfig,
-    installationId: number
+    config: Pick<ServerConfig, "githubAppId" | "githubAppPrivateKey">,
+    installationId: number,
+    signal?: AbortSignal
   ): Promise<OctokitGitHubApi> {
     const auth = createAppAuth({
       appId: config.githubAppId,
@@ -102,7 +103,10 @@ export class OctokitGitHubApi implements GitHubApi {
       type: "installation",
       installationId,
     });
-    return new OctokitGitHubApi(new Octokit({ auth: installationAuth.token }));
+    return new OctokitGitHubApi(new Octokit({
+      auth: installationAuth.token,
+      ...(signal ? { request: { signal } } : {}),
+    }));
   }
 
   async getRepository(owner: string, repo: string): Promise<RepositoryInfo> {

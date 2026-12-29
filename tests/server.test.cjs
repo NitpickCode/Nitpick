@@ -18,6 +18,7 @@ const {
 } = require("../.test-dist/server/src/worker.js");
 const {
   loadServerConfig,
+  loadReviewerConfig,
 } = require("../.test-dist/server/src/config.js");
 const {
   parsePolicy,
@@ -136,6 +137,29 @@ test("startup configuration reports missing setting names without exposing value
       assert.doesNotMatch(error.message, /test-webhook-secret/);
       return true;
     }
+  );
+});
+
+test("standalone reviewer configuration is independent of Azure storage and defaults to dry run", () => {
+  const env = {
+    GITHUB_APP_ID: "123",
+    GITHUB_APP_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----\\nlocal-key\\n-----END PRIVATE KEY-----",
+    AI_API_KEY: "local-ai-key",
+  };
+  const reviewerConfig = loadReviewerConfig(env);
+  assert.equal(reviewerConfig.dryRun, true);
+  assert.equal(reviewerConfig.storageConnectionString, undefined);
+  assert.equal(reviewerConfig.storageAccountName, undefined);
+  assert.equal(
+    loadReviewerConfig({ ...env, REVIEWER_LIVE_EXECUTION: "true" }).dryRun,
+    false
+  );
+  assert.throws(
+    () => loadServerConfig({
+      ...env,
+      GITHUB_WEBHOOK_SECRET: webhookSecret,
+    }),
+    /AzureWebJobsStorage or AZURE_STORAGE_ACCOUNT_NAME/
   );
 });
 

@@ -1,7 +1,10 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { ServerJob } from "./types";
 
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024;
+export const DEFAULT_REVIEW_EXECUTION_DEADLINE_MS = 3 * 60 * 1000;
+const CLOUDFLARE_REVIEW_REQUEST_TIMEOUT_MS = 4 * 60 * 1000;
 const JOB_ID_PATTERN = /^[a-f0-9]{64}$/;
 const LEASE_TOKEN_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -13,9 +16,17 @@ export interface ReviewOwnership {
 
 export interface ReviewerHttpDependencies {
   sharedSecret?: string;
-  authorizeJob?: (ownership: ReviewOwnership) => Promise<boolean>;
-  processJob?: (ownership: ReviewOwnership) => Promise<void>;
+  authorizeJob?: (
+    ownership: ReviewOwnership,
+    signal: AbortSignal
+  ) => Promise<boolean | ServerJob>;
+  processJob?: (
+    ownership: ReviewOwnership,
+    job: ServerJob | undefined,
+    signal: AbortSignal
+  ) => Promise<void>;
   maxBodyBytes?: number;
+  executionDeadlineMs?: number;
 }
 
 class BodyTooLargeError extends Error {}
@@ -116,11 +127,17 @@ function pathname(request: IncomingMessage): string | undefined {
   }
 }
 
+function ownershipKey(ownership: ReviewOwnership): string {
+  return `${ownership.jobId}:${ownership.leaseToken}`;
+}
+
 async function handleRequest(
   request: IncomingMessage,
   response: ServerResponse,
   dependencies: ReviewerHttpDependencies,
-  maxBodyBytes: number
+  maxBodyBytes: number,
+  executionDeadlineMs: number,
+  activeLeases: Set<string>
 ): Promise<void> {
   const path = pathname(request);
   if (!path) {
@@ -187,25 +204,74 @@ async function handleRequest(
     return;
   }
 
-  let authorized: boolean;
-  try {
-    authorized = await dependencies.authorizeJob(ownership);
-  } catch {
-    respond(response, 503, { error: "reviewer_unavailable" });
+  const key = ownershipKey(ownership);
+  if (activeLeases.has(key)) {
+    respond(response, 409, { error: "review_already_processing" });
     return;
   }
-  if (!authorized) {
-    respond(response, 409, { error: "invalid_or_expired_ownership" });
-    return;
-  }
+  activeLeases.add(key);
+  const controller = new AbortController();
+  let deadlineExpired = false;
+  const deadlineTimer = setTimeout(() => {
+    deadlineExpired = true;
+    controller.abort();
+    if (!response.destroyed && !response.writableEnded) {
+      respond(response, 504, { error: "review_deadline_exceeded" });
+    }
+  }, executionDeadlineMs);
+  const abortOnDisconnect = () => {
+    if (!response.writableEnded) controller.abort();
+  };
+  request.once("aborted", abortOnDisconnect);
+  response.once("close", abortOnDisconnect);
+  request.socket.once("close", abortOnDisconnect);
 
   try {
-    await dependencies.processJob(ownership);
-  } catch {
-    respond(response, 500, { error: "review_failed" });
-    return;
+    let authorized: boolean | ServerJob;
+    try {
+      authorized = await dependencies.authorizeJob(ownership, controller.signal);
+    } catch {
+      if (!response.destroyed && !response.writableEnded) {
+        respond(response, 503, { error: "reviewer_unavailable" });
+      }
+      return;
+    }
+    if (!authorized) {
+      if (!response.destroyed && !response.writableEnded) {
+        respond(response, 409, { error: "invalid_or_expired_ownership" });
+      }
+      return;
+    }
+    if (controller.signal.aborted) return;
+
+    try {
+      await dependencies.processJob(
+        ownership,
+        authorized === true ? undefined : authorized,
+        controller.signal
+      );
+    } catch {
+      if (!deadlineExpired && !controller.signal.aborted &&
+          !response.destroyed && !response.writableEnded) {
+        respond(response, 500, { error: "review_failed" });
+      }
+      return;
+    }
+    if (
+      !deadlineExpired &&
+      !controller.signal.aborted &&
+      !response.destroyed &&
+      !response.writableEnded
+    ) {
+      respond(response, 200, { status: "completed" });
+    }
+  } finally {
+    clearTimeout(deadlineTimer);
+    request.removeListener("aborted", abortOnDisconnect);
+    response.removeListener("close", abortOnDisconnect);
+    request.socket.removeListener("close", abortOnDisconnect);
+    activeLeases.delete(key);
   }
-  respond(response, 200, { status: "completed" });
 }
 
 export function createReviewerHttpServer(
@@ -215,10 +281,27 @@ export function createReviewerHttpServer(
   if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes <= 0) {
     throw new Error("Invalid reviewer request body limit.");
   }
+  const executionDeadlineMs =
+    dependencies.executionDeadlineMs ?? DEFAULT_REVIEW_EXECUTION_DEADLINE_MS;
+  if (
+    !Number.isSafeInteger(executionDeadlineMs) ||
+    executionDeadlineMs <= 0 ||
+    executionDeadlineMs >= CLOUDFLARE_REVIEW_REQUEST_TIMEOUT_MS
+  ) {
+    throw new Error("Reviewer execution deadline must be shorter than the Cloudflare request timeout.");
+  }
+  const activeLeases = new Set<string>();
 
   return createServer((request, response) => {
-    void handleRequest(request, response, dependencies, maxBodyBytes).catch(() => {
-      if (response.headersSent) {
+    void handleRequest(
+      request,
+      response,
+      dependencies,
+      maxBodyBytes,
+      executionDeadlineMs,
+      activeLeases
+    ).catch(() => {
+      if (response.headersSent || response.destroyed) {
         response.destroy();
       } else {
         respond(response, 500, { error: "review_failed" });

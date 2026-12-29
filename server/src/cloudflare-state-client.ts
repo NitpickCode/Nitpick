@@ -25,6 +25,14 @@ export interface CloudflareStateClientConfig {
   jobId: string;
   leaseToken: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export class CloudflareStateOwnershipError extends Error {
+  constructor() {
+    super("Cloudflare state API rejected job ownership.");
+    this.name = "CloudflareStateOwnershipError";
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -337,11 +345,16 @@ export class CloudflareStateClient {
           ...additionalFields,
         }),
         redirect: "manual",
-        signal: controller.signal,
+        signal: this.config.signal
+          ? AbortSignal.any([controller.signal, this.config.signal])
+          : controller.signal,
       });
       enforceDeadline();
       if (response.status !== 200) {
         await response.body?.cancel();
+        if (response.status === 409) {
+          throw new CloudflareStateOwnershipError();
+        }
         throw new Error(`Cloudflare state API request failed (HTTP ${response.status}).`);
       }
       const payload = await responseJson(response);
@@ -352,6 +365,10 @@ export class CloudflareStateClient {
       return payload;
     } catch (error) {
       if (timedOut) throw new Error("Cloudflare state API request timed out.");
+      if (this.config.signal?.aborted) {
+        throw new Error("Cloudflare state API request was cancelled.");
+      }
+      if (error instanceof CloudflareStateOwnershipError) throw error;
       if (error instanceof Error && error.message.startsWith("Cloudflare state API")) {
         throw error;
       }

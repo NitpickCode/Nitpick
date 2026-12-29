@@ -26,7 +26,7 @@
     "build:reviewer": "npm run build --workspace @nitpick/server",
     "start:server": "npm run start --workspace @nitpick/server",
     "start:reviewer": "npm run start:reviewer --workspace @nitpick/server",
-    "test": "tsc -p tsconfig.test.json && node --test tests/scoring.test.cjs tests/review-comment.test.cjs tests/reviewer-safety.test.cjs tests/git-diff.test.cjs tests/cli.test.cjs tests/action.test.cjs tests/policy.test.cjs tests/check-run.test.cjs tests/commands.test.cjs tests/review.test.cjs tests/server.test.cjs tests/reviewer-http.test.cjs tests/cloudflare-state-client.test.cjs",
+    "test": "tsc -p tsconfig.test.json && node --test tests/scoring.test.cjs tests/review-comment.test.cjs tests/reviewer-safety.test.cjs tests/git-diff.test.cjs tests/cli.test.cjs tests/action.test.cjs tests/policy.test.cjs tests/check-run.test.cjs tests/commands.test.cjs tests/review.test.cjs tests/server.test.cjs tests/reviewer-http.test.cjs tests/reviewer-integration.test.cjs tests/cloudflare-state-client.test.cjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
