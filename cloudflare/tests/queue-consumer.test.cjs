@@ -2,6 +2,7 @@ const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { resolve } = require("node:path");
+const { createServer } = require("node:http");
 const {
   D1JobOutbox,
 } = require("../../.test-dist/cloudflare-tests/cloudflare/src/outbox.js");
@@ -11,6 +12,12 @@ const {
 const {
   createQueueConsumer,
 } = require("../../.test-dist/cloudflare-tests/cloudflare/src/queue-consumer.js");
+const {
+  createCloudflareReviewer,
+} = require("../../.test-dist/cloudflare-tests/cloudflare/src/reviewer-adapter.js");
+const {
+  PROCESSING_LEASE_MS,
+} = require("../../.test-dist/cloudflare-tests/cloudflare/src/job-lease.js");
 const { hash } = require("../../.test-dist/cloudflare-tests/cloudflare/src/storage.js");
 
 let platform;
@@ -103,6 +110,64 @@ function consume(item, reviewer) {
     { messages: [item] },
     { DB: db }
   );
+}
+
+async function withMockReviewer(handler, run) {
+  const server = createServer(handler);
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  try {
+    await run(`http://127.0.0.1:${address.port}`);
+  } finally {
+    await new Promise((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+    });
+  }
+}
+
+function consumeWithReviewer(item, reviewer) {
+  return createQueueConsumer(reviewer)(
+    { messages: [item] },
+    { DB: db }
+  );
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
+async function withFakeAdapterTimers(run) {
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  const timers = [];
+  global.setTimeout = (callback, delay, ...args) => {
+    if (delay === 4 * 60 * 1000 || delay === PROCESSING_LEASE_MS / 3) {
+      const timer = { callback, delay, args, cleared: false };
+      timers.push(timer);
+      return timer;
+    }
+    return originalSetTimeout(callback, delay, ...args);
+  };
+  global.clearTimeout = (timer) => {
+    if (timer && typeof timer === "object" && "callback" in timer) {
+      timer.cleared = true;
+      return;
+    }
+    originalClearTimeout(timer);
+  };
+  try {
+    await run(timers);
+  } finally {
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
 }
 
 test("processes a successful job once and acknowledges duplicate delivery", async () => {
@@ -299,6 +364,204 @@ test("redispatches dispatched jobs after expired leases and respects completion 
   assert.equal(state.failure_code, "attempts_exhausted");
   assert.equal(sent.includes(completedId), true);
   assert.equal(sent.filter((id) => id === completedId).length, 1);
+});
+
+test("HTTP reviewer receives only job ownership and completes the durable job", async () => {
+  const jobId = await createJob("consumer-http-reviewer-success");
+  const requestSecret = "mock-reviewer-secret";
+
+  await withMockReviewer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    assert.equal(request.method, "POST");
+    assert.equal(request.url, "/review");
+    assert.equal(request.headers.authorization, `Bearer ${requestSecret}`);
+    assert.equal(request.headers["content-type"], "application/json");
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    assert.deepEqual(Object.keys(body).sort(), ["jobId", "leaseToken"]);
+    assert.equal(body.jobId, jobId);
+    assert.match(body.leaseToken, /^[0-9a-f-]{36}$/);
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ status: "completed" }));
+  }, async (url) => {
+    const completed = message(jobId);
+    await consumeWithReviewer(completed, createCloudflareReviewer({
+      REVIEWER_URL: url,
+      REVIEWER_SHARED_SECRET: requestSecret,
+    }));
+    assert.equal(completed.acknowledged, true);
+    assert.equal((await jobState(jobId)).completed_at > 0, true);
+  });
+});
+
+test("HTTP reviewer failures use durable retries and never follow redirects", async () => {
+  const jobId = await createJob("consumer-http-reviewer-redirect");
+  let redirectedRequests = 0;
+  await withMockReviewer((_request, response) => {
+    redirectedRequests += 1;
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ status: "completed" }));
+  }, async (redirectTarget) => {
+    await withMockReviewer((_request, response) => {
+      response.writeHead(302, {
+        location: `${redirectTarget}/leaked`,
+      });
+      response.end("private response body");
+    }, async (url) => {
+      const item = message(jobId);
+      await consumeWithReviewer(item, createCloudflareReviewer({
+        REVIEWER_URL: url,
+        REVIEWER_SHARED_SECRET: "redirect-test-secret",
+      }));
+      assert.deepEqual(item.retryOptions, { delaySeconds: 30 });
+      assert.equal(item.acknowledged, false);
+      const state = await jobState(jobId);
+      assert.equal(state.processing_attempts, 1);
+      assert.equal(state.failure_code, null);
+      assert.ok(state.retry_after > Date.now());
+    });
+  });
+  assert.equal(redirectedRequests, 0);
+});
+
+test("HTTP reviewer requires an exact completed response and configured credentials", async () => {
+  const jobId = await createJob("consumer-http-reviewer-incomplete");
+  await withMockReviewer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ status: "pending" }));
+  }, async (url) => {
+    const incomplete = message(jobId);
+    await consumeWithReviewer(incomplete, createCloudflareReviewer({
+      REVIEWER_URL: url,
+      REVIEWER_SHARED_SECRET: "incomplete-test-secret",
+    }));
+    assert.deepEqual(incomplete.retryOptions, { delaySeconds: 30 });
+    await db.prepare(`
+      UPDATE review_jobs SET retry_after = ? WHERE job_id = ?
+    `).bind(Date.now() - 1, jobId).run();
+    const missingConfig = message(jobId);
+    await consumeWithReviewer(missingConfig, createCloudflareReviewer({}));
+    assert.deepEqual(missingConfig.retryOptions, { delaySeconds: 60 });
+    assert.equal((await jobState(jobId)).processing_attempts, 1);
+  });
+});
+
+test("in-flight lease renewal does not schedule another timer after review cleanup", async () => {
+  const requestReceived = deferred();
+  const sendResponse = deferred();
+  const renewalStarted = deferred();
+  const finishRenewal = deferred();
+
+  await withMockReviewer(async (request, response) => {
+    for await (const _chunk of request) {
+      // Consume the request before holding the response.
+    }
+    requestReceived.resolve();
+    await sendResponse.promise;
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ status: "completed" }));
+  }, async (url) => {
+    await withFakeAdapterTimers(async (timers) => {
+      const reviewer = createCloudflareReviewer({
+        REVIEWER_URL: url,
+        REVIEWER_SHARED_SECRET: "renewal-race-secret",
+      });
+      const reviewing = reviewer.review(review("renewal-race", "repo"), {
+        jobId: "a".repeat(64),
+        leaseToken: "00000000-0000-4000-8000-000000000001",
+        renewLease() {
+          renewalStarted.resolve();
+          return finishRenewal.promise;
+        },
+      });
+
+      await requestReceived.promise;
+      const renewalTimer = timers.find(
+        (timer) => timer.delay === PROCESSING_LEASE_MS / 3
+      );
+      assert.ok(renewalTimer);
+      renewalTimer.callback(...renewalTimer.args);
+      await renewalStarted.promise;
+      sendResponse.resolve();
+      await reviewing;
+      finishRenewal.resolve(true);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      assert.equal(
+        timers.filter((timer) => timer.delay === PROCESSING_LEASE_MS / 3).length,
+        1
+      );
+      assert.equal(renewalTimer.cleared, true);
+    });
+  });
+});
+
+test("timeout raised while reading the response body prevents completion", async () => {
+  const bodyReadStarted = deferred();
+  const finishBody = deferred();
+  const originalFetch = global.fetch;
+  let requestSignal;
+
+  await withFakeAdapterTimers(async (timers) => {
+    global.fetch = async (_url, init) => {
+      requestSignal = init.signal;
+      const body = new ReadableStream({
+        pull(controller) {
+          bodyReadStarted.resolve();
+          return finishBody.promise.then(() => {
+            controller.enqueue(
+              new TextEncoder().encode(JSON.stringify({ status: "completed" }))
+            );
+            controller.close();
+          });
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    try {
+      const reviewer = createCloudflareReviewer({
+        REVIEWER_URL: "http://localhost:3000",
+        REVIEWER_SHARED_SECRET: "timeout-race-secret",
+      });
+      const reviewing = reviewer.review(review("timeout-race", "repo"), {
+        jobId: "b".repeat(64),
+        leaseToken: "00000000-0000-4000-8000-000000000002",
+        async renewLease() {
+          return true;
+        },
+      });
+
+      await bodyReadStarted.promise;
+      const timeout = timers.find((timer) => timer.delay === 4 * 60 * 1000);
+      assert.ok(timeout);
+      timeout.callback(...timeout.args);
+      finishBody.resolve();
+      await assert.rejects(reviewing, /Reviewer request timed out/);
+      assert.equal(requestSignal.aborted, true);
+      assert.equal(timeout.cleared, true);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+});
+
+test("missing reviewer configuration retries without consuming processing attempts", async () => {
+  const jobId = await createJob("consumer-http-reviewer-missing-config");
+  const reviewer = createCloudflareReviewer({});
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const item = message(jobId, attempt + 1);
+    await consumeWithReviewer(item, reviewer);
+    assert.deepEqual(item.retryOptions, { delaySeconds: 60 });
+    assert.equal(item.acknowledged, false);
+  }
+
+  assert.equal((await jobState(jobId)).processing_attempts, 0);
 });
 
 test("claim atomically terminalizes expired exhausted jobs", async () => {

@@ -13,6 +13,7 @@
     "src/rate-limit.ts",
     "src/outbox.ts",
     "src/job-lease.ts",
-    "src/queue-consumer.ts"
+    "src/queue-consumer.ts",
+    "src/reviewer-adapter.ts"
   ]
 }

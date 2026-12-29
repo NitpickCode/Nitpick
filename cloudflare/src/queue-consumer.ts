@@ -15,6 +15,7 @@ export interface ReviewJobOwnership {
 }
 
 export interface ReviewJobReviewer {
+  validateConfiguration?(): void;
   review(job: ServerJob, ownership: ReviewJobOwnership): Promise<void>;
 }
 
@@ -37,7 +38,7 @@ export interface QueueConsumerDependencies {
 export function createQueueConsumer(
   reviewer: ReviewJobReviewer
 ): (
-  batch: MessageBatch<string>,
+  batch: MessageBatch<unknown>,
   env: { DB: D1Database }
 ) => Promise<void> {
   return (batch, env) =>
@@ -71,6 +72,13 @@ async function processMessage(
   let attempts = 0;
   let failureCode: JobFailureCode = "review_failed";
   try {
+    try {
+      dependencies.reviewer.validateConfiguration?.();
+    } catch {
+      message.retry({ delaySeconds: BUSY_RETRY_DELAY_SECONDS });
+      return;
+    }
+
     const claim = await dependencies.leases.claim(jobId);
     if (
       claim.status === "missing" ||

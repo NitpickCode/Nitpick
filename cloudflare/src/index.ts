@@ -2,11 +2,15 @@ import { loadWebhookConfig } from "../../server/src/config";
 import { handleWebhook } from "../../server/src/webhook";
 import type { ServerLogger } from "../../server/src/types";
 import { D1JobOutbox } from "./outbox";
+import { createQueueConsumer } from "./queue-consumer";
+import { createCloudflareReviewer } from "./reviewer-adapter";
 import { D1StorageAdapter } from "./storage";
 
 interface Env {
   DB: D1Database;
   REVIEW_QUEUE: Queue<string>;
+  REVIEWER_URL?: string;
+  REVIEWER_SHARED_SECRET?: string;
   GITHUB_APP_ID: string;
   GITHUB_WEBHOOK_SECRET: string;
   DISABLED?: string;
@@ -100,5 +104,15 @@ export default {
         errorCode: "webhook_enqueue_failed",
       });
     }
+  },
+
+  async queue(
+    batch: MessageBatch<unknown>,
+    env: Env
+  ): Promise<void> {
+    await createQueueConsumer(createCloudflareReviewer({
+      REVIEWER_URL: env.REVIEWER_URL,
+      REVIEWER_SHARED_SECRET: env.REVIEWER_SHARED_SECRET,
+    }))(batch, env);
   },
 } satisfies ExportedHandler<Env>;
