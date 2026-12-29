@@ -4,6 +4,9 @@ const { createHmac } = require("node:crypto");
 const { readFileSync } = require("node:fs");
 const { resolve } = require("node:path");
 const { hash } = require("../../.test-dist/cloudflare-tests/cloudflare/src/storage.js");
+const {
+  D1JobLeaseStore,
+} = require("../../.test-dist/cloudflare-tests/cloudflare/src/job-lease.js");
 
 const worker = require("../../.test-dist/cloudflare-tests/cloudflare/src/index.js").default;
 const secret = "integration-test-secret-not-a-real-credential";
@@ -131,6 +134,53 @@ async function sendWebhook({
   return { response, queue };
 }
 
+async function createAuthorizedJob(deliveryId) {
+  const payload = JSON.parse(pullRequestPayload());
+  payload.repository.owner.login = `owner-${deliveryId}`;
+  payload.repository.name = `repo-${deliveryId}`;
+  payload.repository.full_name =
+    `${payload.repository.owner.login}/${payload.repository.name}`;
+  const body = JSON.stringify(payload);
+  const { response, queue } = await sendWebhook({
+    body,
+    deliveryId,
+    signature: signed(body),
+  });
+  assert.equal(response.status, 202);
+  assert.equal(queue.jobs.length, 1);
+  const jobId = queue.jobs[0];
+  const claim = await new D1JobLeaseStore(platform.env.DB).claim(jobId);
+  assert.equal(claim.status, "acquired");
+  if (claim.status !== "acquired") throw new Error("Could not claim test job.");
+  return { jobId, leaseToken: claim.token, job: claim.job };
+}
+
+async function authorizeJob(
+  ownership,
+  { secret, env = {}, headers = {} } = {}
+) {
+  const requestHeaders = {
+    "content-type": "application/json",
+    ...headers,
+  };
+  if (secret !== undefined) {
+    requestHeaders.authorization = `Bearer ${secret}`;
+  }
+  return worker.fetch(
+    new Request("https://worker.test/internal/jobs/authorize", {
+      method: "POST",
+      headers: requestHeaders,
+      body: JSON.stringify(ownership),
+    }),
+    {
+      ...platform.env,
+      ...baseEnv,
+      ...env,
+      REVIEW_QUEUE: queueMock(),
+    }
+  );
+}
+
 test("health endpoint returns 200", async () => {
   const response = await worker.fetch(
     new Request("https://worker.test/health"),
@@ -139,6 +189,164 @@ test("health endpoint returns 200", async () => {
 
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { status: "ok" });
+});
+
+test("internal authorization requires its dedicated state secret", async () => {
+  const created = await createAuthorizedJob("internal-authentication");
+  const ownership = { jobId: created.jobId, leaseToken: created.leaseToken };
+  const missingSecret = await authorizeJob(ownership, {});
+  assert.equal(missingSecret.status, 503);
+
+  const wrongSecret = await authorizeJob(ownership, {
+    secret: "not-the-state-secret",
+    env: { REVIEWER_STATE_SECRET: "state-secret" },
+  });
+  assert.equal(wrongSecret.status, 401);
+
+  const reviewerSecretIsNotAccepted = await authorizeJob(ownership, {
+    secret: "reviewer-secret",
+    env: {
+      REVIEWER_SHARED_SECRET: "reviewer-secret",
+      REVIEWER_STATE_SECRET: "state-secret",
+    },
+  });
+  assert.equal(reviewerSecretIsNotAccepted.status, 401);
+});
+
+test("internal authorization rejects invalid ownership tokens with 409", async () => {
+  const created = await createAuthorizedJob("internal-invalid-token");
+  const response = await authorizeJob({
+    jobId: created.jobId,
+    leaseToken: "00000000-0000-4000-8000-000000000099",
+  }, {
+    secret: "state-secret",
+    env: { REVIEWER_STATE_SECRET: "state-secret" },
+  });
+  assert.equal(response.status, 409);
+});
+
+test("internal authorization rejects expired leases with 409", async () => {
+  const created = await createAuthorizedJob("internal-expired-lease");
+  await platform.env.DB.prepare(`
+    UPDATE review_jobs SET processing_lease_until = ? WHERE job_id = ?
+  `).bind(Date.now() - 1, created.jobId).run();
+  const response = await authorizeJob({
+    jobId: created.jobId,
+    leaseToken: created.leaseToken,
+  }, {
+    secret: "state-secret",
+    env: { REVIEWER_STATE_SECRET: "state-secret" },
+  });
+  assert.equal(response.status, 409);
+});
+
+test("internal authorization rejects completed jobs with 409", async () => {
+  const created = await createAuthorizedJob("internal-completed-job");
+  assert.equal(
+    await new D1JobLeaseStore(platform.env.DB).complete(
+      created.jobId,
+      created.leaseToken
+    ),
+    true
+  );
+  const response = await authorizeJob({
+    jobId: created.jobId,
+    leaseToken: created.leaseToken,
+  }, {
+    secret: "state-secret",
+    env: { REVIEWER_STATE_SECRET: "state-secret" },
+  });
+  assert.equal(response.status, 409);
+});
+
+test("internal authorization rejects terminally failed jobs with 409", async () => {
+  const created = await createAuthorizedJob("internal-terminal-job");
+  await platform.env.DB.prepare(`
+    UPDATE review_jobs SET terminal_failed_at = ? WHERE job_id = ?
+  `).bind(Date.now(), created.jobId).run();
+  const response = await authorizeJob({
+    jobId: created.jobId,
+    leaseToken: created.leaseToken,
+  }, {
+    secret: "state-secret",
+    env: { REVIEWER_STATE_SECRET: "state-secret" },
+  });
+  assert.equal(response.status, 409);
+});
+
+test("internal authorization returns the validated authoritative job payload", async () => {
+  const created = await createAuthorizedJob("internal-authorized-job");
+  const response = await authorizeJob({
+    jobId: created.jobId,
+    leaseToken: created.leaseToken,
+  }, {
+    secret: "state-secret",
+    env: { REVIEWER_STATE_SECRET: "state-secret" },
+  });
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.deepEqual(result, { job: created.job });
+  assert.equal(JSON.stringify(result).includes(created.leaseToken), false);
+});
+
+test("internal authorization fails closed when D1 is unavailable", async () => {
+  const response = await worker.fetch(
+    new Request("https://worker.test/internal/jobs/authorize", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer state-secret",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jobId: "a".repeat(64),
+        leaseToken: "00000000-0000-4000-8000-000000000001",
+      }),
+    }),
+    {
+      DB: {
+        prepare() {
+          throw new Error("private database failure");
+        },
+      },
+      REVIEWER_STATE_SECRET: "state-secret",
+    }
+  );
+  assert.equal(response.status, 503);
+  assert.doesNotMatch(await response.text(), /private database failure/);
+});
+
+test("internal authorization enforces a request body limit and exact fields", async () => {
+  const created = await createAuthorizedJob("internal-body-limit");
+  const tooLarge = await worker.fetch(
+    new Request("https://worker.test/internal/jobs/authorize", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer state-secret",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        ...created,
+        padding: "x".repeat(17 * 1024),
+      }),
+    }),
+    {
+      ...platform.env,
+      ...baseEnv,
+      REVIEWER_STATE_SECRET: "state-secret",
+      REVIEW_QUEUE: queueMock(),
+    }
+  );
+  assert.equal(tooLarge.status, 413);
+
+  const extraField = await authorizeJob({
+    jobId: created.jobId,
+    leaseToken: created.leaseToken,
+    payload: "not-allowed",
+  }, {
+    secret: "state-secret",
+    env: { REVIEWER_STATE_SECRET: "state-secret" },
+  });
+  assert.equal(extraField.status, 400);
 });
 
 test("missing signature returns 401", async () => {

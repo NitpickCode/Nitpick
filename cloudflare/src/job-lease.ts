@@ -6,6 +6,14 @@ import type {
 export const PROCESSING_LEASE_MS = 5 * 60 * 1000;
 export const MAX_PROCESSING_ATTEMPTS = 5;
 export const MAX_RETRY_DELAY_SECONDS = 60 * 60;
+const JOB_ID_PATTERN = /^[a-f0-9]{64}$/;
+const LEASE_TOKEN_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export interface ReviewJobOwnership {
+  jobId: string;
+  leaseToken: string;
+}
 
 export type JobFailureCode =
   | "invalid_payload"
@@ -73,13 +81,32 @@ function isServerJob(value: unknown): value is ServerJob {
     positiveInteger(value.generation);
 }
 
-function parseJob(payloadJson: string): ServerJob | undefined {
+export function parseServerJobPayload(payloadJson: string): ServerJob | undefined {
   try {
     const payload: unknown = JSON.parse(payloadJson);
     return isServerJob(payload) ? payload : undefined;
   } catch {
     return undefined;
   }
+}
+
+export function parseReviewJobOwnership(
+  value: unknown
+): ReviewJobOwnership | undefined {
+  if (!isRecord(value)) return undefined;
+  const keys = Object.keys(value);
+  if (
+    keys.length !== 2 ||
+    !Object.hasOwn(value, "jobId") ||
+    !Object.hasOwn(value, "leaseToken") ||
+    typeof value.jobId !== "string" ||
+    !JOB_ID_PATTERN.test(value.jobId) ||
+    typeof value.leaseToken !== "string" ||
+    !LEASE_TOKEN_PATTERN.test(value.leaseToken)
+  ) {
+    return undefined;
+  }
+  return { jobId: value.jobId, leaseToken: value.leaseToken };
 }
 
 function leaseExpiry(now: number, durationMs: number): number {
@@ -147,7 +174,7 @@ export class D1JobLeaseStore {
           .first<{ payload_json: string; processing_attempts: number }>();
 
         if (acquired) {
-          const job = parseJob(acquired.payload_json);
+          const job = parseServerJobPayload(acquired.payload_json);
           if (!job) {
             const invalidated = await this.db.prepare(`
               UPDATE review_jobs
@@ -232,6 +259,31 @@ export class D1JobLeaseStore {
       return result.meta.changes === 1;
     } catch {
       throw new Error("Could not renew review job lease.");
+    }
+  }
+
+  async authorize(
+    jobId: string,
+    token: string
+  ): Promise<ServerJob | undefined> {
+    try {
+      const row = await this.db.prepare(`
+        SELECT payload_json
+        FROM review_jobs
+        WHERE job_id = ?
+          AND processing_lease_token = ?
+          AND processing_lease_until > ?
+          AND completed_at IS NULL
+          AND terminal_failed_at IS NULL
+      `).bind(jobId, token, Date.now())
+        .first<{ payload_json: string }>();
+
+      if (!row) return undefined;
+      const job = parseServerJobPayload(row.payload_json);
+      if (!job) throw new Error("Stored review job is invalid.");
+      return job;
+    } catch {
+      throw new Error("Could not authorize review job.");
     }
   }
 
