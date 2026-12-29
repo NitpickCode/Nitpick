@@ -2,14 +2,10 @@ import { loadWebhookConfig } from "../../server/src/config";
 import { handleWebhook } from "../../server/src/webhook";
 import type { ServerLogger } from "../../server/src/types";
 import { D1JobOutbox } from "./outbox";
-import { D1JobLeaseStore, parseReviewJobOwnership } from "./job-lease";
 import { createQueueConsumer } from "./queue-consumer";
 import { createCloudflareReviewer } from "./reviewer-adapter";
+import { handleReviewerStateApi } from "./state-api";
 import { D1StorageAdapter } from "./storage";
-
-const INTERNAL_AUTHORIZE_PATH = "/internal/jobs/authorize";
-const MAX_AUTHORIZATION_BODY_BYTES = 16 * 1024;
-const BEARER_PATTERN = /^Bearer ([^\s]+)$/i;
 
 interface Env {
   DB: D1Database;
@@ -17,150 +13,15 @@ interface Env {
   REVIEWER_URL?: string;
   REVIEWER_SHARED_SECRET?: string;
   REVIEWER_STATE_SECRET?: string;
+  INSTALLATION_DAILY_REVIEW_CAP?: string;
+  REPOSITORY_DAILY_REVIEW_CAP?: string;
+  PR_COOLDOWN_MINUTES?: string;
   GITHUB_APP_ID: string;
   GITHUB_WEBHOOK_SECRET: string;
   DISABLED?: string;
   ALLOWED_INSTALLATION_IDS?: string;
   DENIED_INSTALLATION_IDS?: string;
   MAX_WEBHOOK_BODY_BYTES?: string;
-}
-
-class AuthorizationBodyTooLargeError extends Error {}
-
-async function matchesReviewerStateSecret(
-  request: Request,
-  expectedSecret: string
-): Promise<boolean> {
-  const authorization = request.headers.get("authorization");
-  const candidate = authorization
-    ? BEARER_PATTERN.exec(authorization)?.[1]
-    : undefined;
-  if (!candidate) return false;
-
-  const encoder = new TextEncoder();
-  const [candidateDigest, expectedDigest] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(candidate)),
-    crypto.subtle.digest("SHA-256", encoder.encode(expectedSecret)),
-  ]);
-  const candidateBytes = new Uint8Array(candidateDigest);
-  const expectedBytes = new Uint8Array(expectedDigest);
-  let difference = 0;
-  for (let index = 0; index < candidateBytes.length; index += 1) {
-    difference |= candidateBytes[index] ^ expectedBytes[index];
-  }
-  return difference === 0;
-}
-
-async function readAuthorizationBody(request: Request): Promise<Uint8Array> {
-  if (!request.body) return new Uint8Array();
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_AUTHORIZATION_BODY_BYTES) {
-        try {
-          await reader.cancel();
-        } catch {
-          // The request may already be cancelled by the runtime.
-        }
-        throw new AuthorizationBodyTooLargeError();
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const body = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return body;
-}
-
-async function handleJobAuthorization(
-  request: Request,
-  env: Env
-): Promise<Response> {
-  if (request.method !== "POST") {
-    return Response.json(
-      { error: "method_not_allowed" },
-      { status: 405, headers: { Allow: "POST" } }
-    );
-  }
-
-  const stateSecret = env.REVIEWER_STATE_SECRET;
-  if (
-    typeof stateSecret !== "string" ||
-    stateSecret.length === 0 ||
-    stateSecret.trim() !== stateSecret
-  ) {
-    return Response.json({ error: "authorization_unavailable" }, { status: 503 });
-  }
-
-  try {
-    if (!await matchesReviewerStateSecret(request, stateSecret)) {
-      return Response.json({ error: "unauthorized" }, { status: 401 });
-    }
-  } catch {
-    return Response.json({ error: "authorization_unavailable" }, { status: 503 });
-  }
-
-  if (
-    request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !==
-    "application/json"
-  ) {
-    return Response.json({ error: "unsupported_media_type" }, { status: 415 });
-  }
-
-  const contentLength = request.headers.get("content-length");
-  if (
-    contentLength !== null &&
-    /^\d+$/.test(contentLength) &&
-    Number(contentLength) > MAX_AUTHORIZATION_BODY_BYTES
-  ) {
-    return Response.json({ error: "payload_too_large" }, { status: 413 });
-  }
-
-  let body: Uint8Array;
-  try {
-    body = await readAuthorizationBody(request);
-  } catch (error) {
-    if (error instanceof AuthorizationBodyTooLargeError) {
-      return Response.json({ error: "payload_too_large" }, { status: 413 });
-    }
-    return Response.json({ error: "invalid_request" }, { status: 400 });
-  }
-
-  let payload: unknown;
-  try {
-    payload = JSON.parse(new TextDecoder().decode(body)) as unknown;
-  } catch {
-    return Response.json({ error: "invalid_request" }, { status: 400 });
-  }
-  const ownership = parseReviewJobOwnership(payload);
-  if (!ownership) {
-    return Response.json({ error: "invalid_job_ownership" }, { status: 400 });
-  }
-
-  try {
-    const job = await new D1JobLeaseStore(env.DB).authorize(
-      ownership.jobId,
-      ownership.leaseToken
-    );
-    if (!job) {
-      return Response.json({ error: "invalid_or_expired_ownership" }, { status: 409 });
-    }
-    return Response.json({ job });
-  } catch {
-    return Response.json({ error: "authorization_unavailable" }, { status: 503 });
-  }
 }
 
 const logger: ServerLogger = {
@@ -186,8 +47,12 @@ export default {
       return Response.json({ status: "ok" });
     }
 
-    if (url.pathname === INTERNAL_AUTHORIZE_PATH) {
-      return handleJobAuthorization(request, env);
+    if (url.pathname.startsWith("/internal/")) {
+      return await handleReviewerStateApi(request, env) ??
+        Response.json(
+          { error: "not_found" },
+          { status: 404, headers: { "Cache-Control": "no-store" } }
+        );
     }
 
     if (url.pathname !== "/webhook") {

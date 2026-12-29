@@ -95,8 +95,15 @@ export function parseReviewJobOwnership(
 ): ReviewJobOwnership | undefined {
   if (!isRecord(value)) return undefined;
   const keys = Object.keys(value);
+  if (keys.length !== 2) return undefined;
+  return parseReviewJobOwnershipFields(value);
+}
+
+export function parseReviewJobOwnershipFields(
+  value: unknown
+): ReviewJobOwnership | undefined {
   if (
-    keys.length !== 2 ||
+    !isRecord(value) ||
     !Object.hasOwn(value, "jobId") ||
     !Object.hasOwn(value, "leaseToken") ||
     typeof value.jobId !== "string" ||

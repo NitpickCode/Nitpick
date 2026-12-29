@@ -4,7 +4,14 @@ import type {
   RateLimitRequest,
   RateLimitDecision,
 } from "../../server/src/rate-limit";
+import { shouldBypassCooldown } from "../../server/src/rate-limit";
+import type { ReviewJob } from "../../server/src/types";
 import { repositoryHash } from "./storage";
+
+export interface OwnedRateLimitResult {
+  authorized: boolean;
+  decision: RateLimitDecision;
+}
 
 export class D1RateLimiter implements RateLimitService {
   constructor(
@@ -20,55 +27,144 @@ export class D1RateLimiter implements RateLimitService {
   async checkAndRecord(
     request: RateLimitRequest
   ): Promise<RateLimitDecision> {
+    return (await this.record(request)).decision;
+  }
+
+  async checkAndRecordForOwnedJob(
+    jobId: string,
+    token: string,
+    job: ReviewJob,
+  ): Promise<OwnedRateLimitResult> {
+    const bypassCooldown = shouldBypassCooldown(job.trigger);
+    return this.record({
+      installationId: job.installationId,
+      owner: job.owner,
+      repo: job.repo,
+      pullNumber: job.pullNumber,
+      now: new Date(),
+      bypassCooldown,
+    }, { jobId, token, job });
+  }
+
+  private async record(
+    request: RateLimitRequest,
+    owned?: { jobId: string; token: string; job: ReviewJob }
+  ): Promise<OwnedRateLimitResult> {
     try {
-      await this.db.prepare(`
-        INSERT INTO rate_limit_reservations (
-          reservation_id,
-          installation_id,
-          repository_hash,
-          pull_number,
-          day,
-          requested_at,
-          installation_cap,
-          repository_cap,
-          cooldown_ms,
-          bypass_cooldown
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).bind(
-        crypto.randomUUID(),
+      const repository = await repositoryHash(request.owner, request.repo);
+      const reservationId = crypto.randomUUID();
+      const day = request.now.toISOString().slice(0, 10);
+      const requestedAt = request.now.getTime();
+      const params = [
+        reservationId,
         request.installationId,
-        await repositoryHash(request.owner, request.repo),
+        repository,
         request.pullNumber,
-        request.now.toISOString().slice(0, 10),
-        request.now.getTime(),
+        day,
+        requestedAt,
         this.config.installationDailyReviewCap,
         this.config.repositoryDailyReviewCap,
         this.config.pullRequestCooldownMs,
-        request.bypassCooldown ? 1 : 0
-      ).run();
+        request.bypassCooldown ? 1 : 0,
+      ];
 
-      return { allowed: true };
+      const result = owned
+        ? await this.db.prepare(`
+            INSERT INTO rate_limit_reservations (
+              reservation_id,
+              installation_id,
+              repository_hash,
+              pull_number,
+              day,
+              requested_at,
+              installation_cap,
+              repository_cap,
+              cooldown_ms,
+              bypass_cooldown
+            )
+            SELECT ?,
+              CAST(json_extract(j.payload_json, '$.installationId') AS INTEGER),
+              ?,
+              CAST(json_extract(j.payload_json, '$.pullNumber') AS INTEGER),
+              ?, ?, ?, ?, ?, ?
+            FROM review_jobs AS j
+            WHERE j.job_id = ?
+              AND j.processing_lease_token = ?
+              AND j.processing_lease_until > ?
+              AND j.completed_at IS NULL
+              AND j.terminal_failed_at IS NULL
+              AND json_extract(j.payload_json, '$.kind') = 'review'
+              AND json_extract(j.payload_json, '$.owner') = ?
+              AND json_extract(j.payload_json, '$.repo') = ?
+              AND json_extract(j.payload_json, '$.installationId') = ?
+              AND json_extract(j.payload_json, '$.pullNumber') = ?
+          `).bind(
+            reservationId,
+            repository,
+            day,
+            requestedAt,
+            this.config.installationDailyReviewCap,
+            this.config.repositoryDailyReviewCap,
+            this.config.pullRequestCooldownMs,
+            request.bypassCooldown ? 1 : 0,
+            owned.jobId,
+            owned.token,
+            Date.now(),
+            owned.job.owner,
+            owned.job.repo,
+            owned.job.installationId,
+            owned.job.pullNumber
+          ).run()
+        : await this.db.prepare(`
+            INSERT INTO rate_limit_reservations (
+              reservation_id,
+              installation_id,
+              repository_hash,
+              pull_number,
+              day,
+              requested_at,
+              installation_cap,
+              repository_cap,
+              cooldown_ms,
+              bypass_cooldown
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).bind(...params).run();
+
+      if (owned && result.meta.changes === 0) {
+        return { authorized: false, decision: { allowed: false } };
+      }
+
+      return { authorized: true, decision: { allowed: true } };
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
 
       if (/\bpr_cooldown\b/.test(message)) {
         return {
-          allowed: false,
-          reason: "Nitpick is within the per-PR review cooldown.",
+          authorized: true,
+          decision: {
+            allowed: false,
+            reason: "Nitpick is within the per-PR review cooldown.",
+          },
         };
       }
 
       if (/\binstallation_cap\b/.test(message)) {
         return {
-          allowed: false,
-          reason: "The installation daily review cap has been reached.",
+          authorized: true,
+          decision: {
+            allowed: false,
+            reason: "The installation daily review cap has been reached.",
+          },
         };
       }
 
       if (/\brepository_cap\b/.test(message)) {
         return {
-          allowed: false,
-          reason: "The repository daily review cap has been reached.",
+          authorized: true,
+          decision: {
+            allowed: false,
+            reason: "The repository daily review cap has been reached.",
+          },
         };
       }
 

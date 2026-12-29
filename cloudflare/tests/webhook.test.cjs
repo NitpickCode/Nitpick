@@ -7,6 +7,12 @@ const { hash } = require("../../.test-dist/cloudflare-tests/cloudflare/src/stora
 const {
   D1JobLeaseStore,
 } = require("../../.test-dist/cloudflare-tests/cloudflare/src/job-lease.js");
+const {
+  repositoryHash,
+} = require("../../.test-dist/cloudflare-tests/cloudflare/src/storage.js");
+const {
+  D1StorageAdapter,
+} = require("../../.test-dist/cloudflare-tests/cloudflare/src/storage.js");
 
 const worker = require("../../.test-dist/cloudflare-tests/cloudflare/src/index.js").default;
 const secret = "integration-test-secret-not-a-real-credential";
@@ -16,6 +22,7 @@ const baseEnv = {
 };
 
 let platform;
+let nextInstallationId = 912000;
 
 before(async () => {
   const { getPlatformProxy } = await import("wrangler");
@@ -134,8 +141,10 @@ async function sendWebhook({
   return { response, queue };
 }
 
-async function createAuthorizedJob(deliveryId) {
-  const payload = JSON.parse(pullRequestPayload());
+async function createAuthorizedJob(deliveryId, trigger = "pull_request") {
+  const payload = JSON.parse(
+    trigger === "check_suite" ? checkSuitePayload() : pullRequestPayload()
+  );
   payload.repository.owner.login = `owner-${deliveryId}`;
   payload.repository.name = `repo-${deliveryId}`;
   payload.repository.full_name =
@@ -144,10 +153,11 @@ async function createAuthorizedJob(deliveryId) {
   const { response, queue } = await sendWebhook({
     body,
     deliveryId,
+    event: trigger,
     signature: signed(body),
   });
   assert.equal(response.status, 202);
-  assert.equal(queue.jobs.length, 1);
+  assert.ok(queue.jobs.length >= 1);
   const jobId = queue.jobs[0];
   const claim = await new D1JobLeaseStore(platform.env.DB).claim(jobId);
   assert.equal(claim.status, "acquired");
@@ -179,6 +189,48 @@ async function authorizeJob(
       REVIEW_QUEUE: queueMock(),
     }
   );
+}
+
+async function callState(ownership, operation, { secret = "state-secret", env = {} } = {}) {
+  const body = { ...ownership, ...operation };
+  return worker.fetch(
+    new Request("https://worker.test/internal/jobs/state", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${secret}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    }),
+    {
+      ...platform.env,
+      ...baseEnv,
+      REVIEWER_STATE_SECRET: "state-secret",
+      ...env,
+      REVIEW_QUEUE: queueMock(),
+    }
+  );
+}
+
+async function createAuthorizedInstallationJob(deliveryId, action = "created") {
+  const body = JSON.stringify({
+    action,
+    installation: { id: nextInstallationId++ },
+    sender: { login: "test-user", type: "User" },
+  });
+  const { response, queue } = await sendWebhook({
+    body,
+    deliveryId,
+    event: "installation",
+    signature: signed(body),
+  });
+  assert.equal(response.status, 202);
+  assert.equal(queue.jobs.length, 1);
+  const jobId = queue.jobs[0];
+  const claim = await new D1JobLeaseStore(platform.env.DB).claim(jobId);
+  assert.equal(claim.status, "acquired");
+  if (claim.status !== "acquired") throw new Error("Could not claim test installation job.");
+  return { jobId, leaseToken: claim.token, job: claim.job };
 }
 
 test("health endpoint returns 200", async () => {
@@ -347,6 +399,266 @@ test("internal authorization enforces a request body limit and exact fields", as
     env: { REVIEWER_STATE_SECRET: "state-secret" },
   });
   assert.equal(extraField.status, 400);
+});
+
+test("state API checks current generation and installation state from the stored review job", async () => {
+  const created = await createAuthorizedJob("state-review-access");
+  const ownership = { jobId: created.jobId, leaseToken: created.leaseToken };
+
+  const current = await callState(ownership, { operation: "is_current" });
+  assert.equal(current.status, 200);
+  assert.equal(current.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await current.json(), { current: true });
+
+  const installationEnabled = await callState(ownership, {
+    operation: "is_installation_enabled",
+  });
+  assert.deepEqual(await installationEnabled.json(), { enabled: true });
+
+  const repoHash = await repositoryHash(created.job.owner, created.job.repo);
+  await platform.env.DB.prepare(`
+    UPDATE review_generations
+    SET generation = ?
+    WHERE repository_hash = ? AND pull_number = ?
+  `).bind(created.job.generation + 1, repoHash, created.job.pullNumber).run();
+  const stale = await callState(ownership, { operation: "is_current" });
+  assert.deepEqual(await stale.json(), { current: false });
+
+  const forbiddenMutation = await callState(ownership, {
+    operation: "set_installation_enabled",
+    enabled: false,
+  });
+  assert.equal(forbiddenMutation.status, 409);
+});
+
+test("state API requires the dedicated reviewer state secret", async () => {
+  const body = JSON.stringify({
+    jobId: "a".repeat(64),
+    leaseToken: "00000000-0000-4000-8000-000000000001",
+    operation: "get_job",
+  });
+  const missingSecret = await worker.fetch(
+    new Request("https://worker.test/internal/jobs/state", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    }),
+    { ...platform.env, REVIEW_QUEUE: queueMock() }
+  );
+  assert.equal(missingSecret.status, 503);
+  assert.equal(missingSecret.headers.get("cache-control"), "no-store");
+
+  const wrongSecret = await worker.fetch(
+    new Request("https://worker.test/internal/jobs/state", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer reviewer-shared-secret",
+        "content-type": "application/json",
+      },
+      body,
+    }),
+    {
+      ...platform.env,
+      REVIEWER_SHARED_SECRET: "reviewer-shared-secret",
+      REVIEWER_STATE_SECRET: "different-state-secret",
+      REVIEW_QUEUE: queueMock(),
+    }
+  );
+  assert.equal(wrongSecret.status, 401);
+});
+
+test("state API updates installation state only for an owned installation job", async () => {
+  const created = await createAuthorizedInstallationJob("state-installation-access");
+  const ownership = { jobId: created.jobId, leaseToken: created.leaseToken };
+  const update = await callState(ownership, {
+    operation: "set_installation_enabled",
+    enabled: true,
+  });
+  assert.equal(update.status, 200);
+  assert.equal(update.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await update.json(), { updated: true });
+  const status = await platform.env.DB.prepare(`
+    SELECT enabled FROM installation_status WHERE installation_id = ?
+  `).bind(created.job.installationId).first("enabled");
+  assert.equal(status, 1);
+
+  const forbiddenRateLimit = await callState(ownership, {
+    operation: "check_and_record_rate_limit",
+  });
+  assert.equal(forbiddenRateLimit.status, 409);
+});
+
+test("installation action determines state and contradictory updates are rejected", async () => {
+  const created = await createAuthorizedInstallationJob("state-installation-mismatch");
+  const ownership = { jobId: created.jobId, leaseToken: created.leaseToken };
+
+  const contradictory = await callState(ownership, {
+    operation: "set_installation_enabled",
+    enabled: false,
+  });
+  assert.equal(contradictory.status, 409);
+
+  const directContradiction = await new D1StorageAdapter(platform.env.DB)
+    .setInstallationEnabledForOwnedJob(created.jobId, created.leaseToken, false);
+  assert.equal(directContradiction, false);
+  const noMutation = await platform.env.DB.prepare(`
+    SELECT enabled FROM installation_status WHERE installation_id = ?
+  `).bind(created.job.installationId).first();
+  assert.equal(noMutation, null);
+
+  const deleted = await createAuthorizedInstallationJob(
+    "state-installation-deleted",
+    "deleted"
+  );
+  const deletedResult = await callState({
+    jobId: deleted.jobId,
+    leaseToken: deleted.leaseToken,
+  }, {
+    operation: "set_installation_enabled",
+    enabled: false,
+  });
+  assert.equal(deletedResult.status, 200);
+  const disabled = await platform.env.DB.prepare(`
+    SELECT enabled FROM installation_status WHERE installation_id = ?
+  `).bind(deleted.job.installationId).first("enabled");
+  assert.equal(disabled, 0);
+});
+
+test("state API atomically rejects expired mutation ownership", async () => {
+  const created = await createAuthorizedInstallationJob("state-expired-mutation");
+  await platform.env.DB.prepare(`
+    INSERT INTO installation_status (installation_id, enabled)
+    VALUES (?, 1)
+    ON CONFLICT(installation_id) DO UPDATE SET enabled = 1
+  `).bind(created.job.installationId).run();
+  await platform.env.DB.prepare(`
+    UPDATE review_jobs SET processing_lease_until = ? WHERE job_id = ?
+  `).bind(Date.now() - 1, created.jobId).run();
+
+  const response = await callState(
+    { jobId: created.jobId, leaseToken: created.leaseToken },
+    { operation: "set_installation_enabled", enabled: false }
+  );
+  assert.equal(response.status, 409);
+  const row = await platform.env.DB.prepare(`
+    SELECT enabled FROM installation_status WHERE installation_id = ?
+  `).bind(created.job.installationId).first();
+  assert.equal(row.enabled, 1);
+});
+
+test("state API preserves review cooldown and records limits atomically", async () => {
+  const created = await createAuthorizedJob("state-rate-limit");
+  const ownership = { jobId: created.jobId, leaseToken: created.leaseToken };
+  const first = await callState(ownership, {
+    operation: "check_and_record_rate_limit",
+  });
+  assert.deepEqual(await first.json(), { decision: { allowed: true } });
+  const firstReservation = await platform.env.DB.prepare(`
+    SELECT requested_at FROM rate_limit_reservations
+    WHERE repository_hash = ? AND pull_number = ?
+  `).bind(
+    await repositoryHash(created.job.owner, created.job.repo),
+    created.job.pullNumber
+  ).first();
+  assert.ok(Math.abs(firstReservation.requested_at - Date.now()) < 5000);
+
+  const manipulatedRequest = await callState(ownership, {
+    operation: "check_and_record_rate_limit",
+    now: "2000-01-01T00:00:00.000Z",
+    bypassCooldown: true,
+  });
+  assert.equal(manipulatedRequest.status, 400);
+  assert.equal(
+    await platform.env.DB.prepare(`
+      SELECT count(*) AS count FROM rate_limit_reservations
+      WHERE repository_hash = ? AND pull_number = ?
+    `).bind(
+      await repositoryHash(created.job.owner, created.job.repo),
+      created.job.pullNumber
+    ).first("count"),
+    1
+  );
+
+  const repeated = await callState(ownership, {
+    operation: "check_and_record_rate_limit",
+  });
+  assert.deepEqual(await repeated.json(), {
+    decision: {
+      allowed: false,
+      reason: "Nitpick is within the per-PR review cooldown.",
+    },
+  });
+
+  await platform.env.DB.prepare(`
+    UPDATE review_jobs SET processing_lease_until = ? WHERE job_id = ?
+  `).bind(Date.now() - 1, created.jobId).run();
+  const rejected = await callState(ownership, {
+    operation: "check_and_record_rate_limit",
+  });
+  assert.equal(rejected.status, 409);
+});
+
+test("cooldown bypass eligibility comes from the authoritative review trigger", async () => {
+  const regular = await createAuthorizedJob("state-cooldown-bypass-denied");
+  const regularOwnership = {
+    jobId: regular.jobId,
+    leaseToken: regular.leaseToken,
+  };
+  assert.deepEqual(
+    await (await callState(regularOwnership, {
+      operation: "check_and_record_rate_limit",
+    })).json(),
+    { decision: { allowed: true } }
+  );
+  assert.equal(
+    (await callState(regularOwnership, {
+      operation: "check_and_record_rate_limit",
+      bypassCooldown: true,
+    })).status,
+    400
+  );
+  assert.deepEqual(
+    await (await callState(regularOwnership, {
+      operation: "check_and_record_rate_limit",
+    })).json(),
+    {
+      decision: {
+        allowed: false,
+        reason: "Nitpick is within the per-PR review cooldown.",
+      },
+    }
+  );
+
+  const ci = await createAuthorizedJob("state-cooldown-bypass-allowed", "check_suite");
+  const ciOwnership = { jobId: ci.jobId, leaseToken: ci.leaseToken };
+  assert.deepEqual(
+    await (await callState(ciOwnership, {
+      operation: "check_and_record_rate_limit",
+    })).json(),
+    { decision: { allowed: true } }
+  );
+  assert.deepEqual(
+    await (await callState(ciOwnership, {
+      operation: "check_and_record_rate_limit",
+    })).json(),
+    { decision: { allowed: true } }
+  );
+});
+
+test("internal routes use no-store and unknown operations fail closed", async () => {
+  const notFound = await worker.fetch(
+    new Request("https://worker.test/internal/not-an-api"),
+    { ...platform.env, REVIEW_QUEUE: queueMock() }
+  );
+  assert.equal(notFound.status, 404);
+  assert.equal(notFound.headers.get("cache-control"), "no-store");
+
+  const created = await createAuthorizedJob("state-unknown-operation");
+  const invalid = await callState(
+    { jobId: created.jobId, leaseToken: created.leaseToken },
+    { operation: "query_database" }
+  );
+  assert.equal(invalid.status, 400);
 });
 
 test("missing signature returns 401", async () => {
