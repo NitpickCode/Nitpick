@@ -1,6 +1,7 @@
 import type { TableClient } from "@azure/data-tables";
 import type { ServerConfig } from "./config";
 import { hash } from "./azure-storage";
+import type { ReviewTrigger } from "./types";
 
 interface LimitCounterEntity {
   partitionKey: string;
@@ -31,6 +32,10 @@ export interface RateLimitRequest {
 
 export interface RateLimitService {
   checkAndRecord(request: RateLimitRequest): Promise<RateLimitDecision>;
+}
+
+export function shouldBypassCooldown(trigger: ReviewTrigger): boolean {
+  return trigger === "check_suite" || trigger === "pull_request_review";
 }
 
 export class TableRateLimiter implements RateLimitService {

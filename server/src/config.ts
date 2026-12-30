@@ -23,6 +23,21 @@ export interface ServerConfig {
   pullRequestCooldownMs: number;
 }
 
+export type ReviewWorkerConfig = Omit<
+  ServerConfig,
+  "githubWebhookSecret" | "storageConnectionString" | "storageAccountName"
+>;
+
+export type WebhookConfig = Pick<
+  ServerConfig,
+  | "githubAppId"
+  | "githubWebhookSecret"
+  | "disabled"
+  | "allowedInstallationIds"
+  | "deniedInstallationIds"
+  | "maxWebhookBodyBytes"
+>;
+
 function requiredValue(
   env: NodeJS.ProcessEnv,
   name: string,
@@ -76,10 +91,51 @@ function normalisePrivateKey(value: string): string {
   return `${key.trim()}\n`;
 }
 
-export function loadServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
+export function loadWebhookConfig(
+  env: NodeJS.ProcessEnv
+): WebhookConfig {
   const missing: string[] = [];
   const githubAppId = requiredValue(env, "GITHUB_APP_ID", missing);
-  const githubWebhookSecret = requiredValue(env, "GITHUB_WEBHOOK_SECRET", missing);
+  const githubWebhookSecret = requiredValue(
+    env, "GITHUB_WEBHOOK_SECRET", missing
+  );
+
+  if (missing.length) {
+    throw new Error(
+      `Missing required environment variables: ${missing.join(", ")}.`
+    );
+  }
+
+  return {
+    githubAppId,
+    githubWebhookSecret,
+    disabled: env.DISABLED?.trim().toLowerCase() === "true",
+    allowedInstallationIds: installationIds(env, "ALLOWED_INSTALLATION_IDS"),
+    deniedInstallationIds: installationIds(env, "DENIED_INSTALLATION_IDS"),
+    maxWebhookBodyBytes: integerSetting(
+      env, "MAX_WEBHOOK_BODY_BYTES", 1_000_000, 1
+    ),
+  };
+}
+
+function loadRuntimeConfig(
+  env: NodeJS.ProcessEnv,
+  mode: "azure"
+): ServerConfig;
+function loadRuntimeConfig(
+  env: NodeJS.ProcessEnv,
+  mode: "reviewer"
+): ReviewWorkerConfig;
+function loadRuntimeConfig(
+  env: NodeJS.ProcessEnv,
+  mode: "azure" | "reviewer"
+): ServerConfig | ReviewWorkerConfig {
+  const missing: string[] = [];
+  const githubAppId = requiredValue(env, "GITHUB_APP_ID", missing);
+  const githubWebhookSecret =
+    mode === "azure"
+      ? requiredValue(env, "GITHUB_WEBHOOK_SECRET", missing)
+      : undefined;
   const rawPrivateKey = requiredValue(env, "GITHUB_APP_PRIVATE_KEY", missing);
   const aiApiKey = requiredValue(env, "AI_API_KEY", missing);
   const storageConnectionString =
@@ -87,7 +143,11 @@ export function loadServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
   const storageAccountName =
     env.AZURE_STORAGE_ACCOUNT_NAME?.trim() ||
     env.AzureWebJobsStorage__accountName?.trim();
-  if (!storageConnectionString && !storageAccountName) {
+  if (
+    mode === "azure" &&
+    !storageConnectionString &&
+    !storageAccountName
+  ) {
     missing.push("AzureWebJobsStorage or AZURE_STORAGE_ACCOUNT_NAME");
   }
   if (missing.length) {
@@ -102,9 +162,8 @@ export function loadServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
   const allowedInstallationIds = installationIds(env, "ALLOWED_INSTALLATION_IDS");
   const deniedInstallationIds = installationIds(env, "DENIED_INSTALLATION_IDS");
 
-  return {
+  const config = {
     githubAppId,
-    githubWebhookSecret,
     githubAppPrivateKey: normalisePrivateKey(rawPrivateKey),
     aiApiKey,
     aiBaseUrl: env.AI_BASE_URL?.trim() || DEFAULT_BASE_URL,
@@ -112,10 +171,11 @@ export function loadServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
     fallbackModel,
     fallbackBaseUrl,
     fallbackApiKey,
-    storageConnectionString,
-    storageAccountName,
     disabled: rawDisabled === "true",
-    dryRun: rawDryRun === "true",
+    dryRun:
+      rawDryRun === "true" ||
+      (mode === "reviewer" &&
+        env.REVIEWER_LIVE_EXECUTION?.trim().toLowerCase() !== "true"),
     allowedInstallationIds,
     deniedInstallationIds,
     maxWebhookBodyBytes: integerSetting(env, "MAX_WEBHOOK_BODY_BYTES", 1_000_000, 1),
@@ -130,9 +190,29 @@ export function loadServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
     pullRequestCooldownMs:
       integerSetting(env, "PR_COOLDOWN_MINUTES", 15, 0) * 60_000,
   };
+
+  return mode === "azure"
+    ? {
+        ...config,
+        githubWebhookSecret: githubWebhookSecret!,
+        storageConnectionString,
+        storageAccountName,
+      }
+    : config;
 }
 
-export function installationIsAllowed(config: ServerConfig, installationId: number): boolean {
+export function loadServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
+  return loadRuntimeConfig(env, "azure");
+}
+
+export function loadReviewerConfig(env: NodeJS.ProcessEnv): ReviewWorkerConfig {
+  return loadRuntimeConfig(env, "reviewer");
+}
+
+export function installationIsAllowed(
+  config: Pick<ServerConfig, "allowedInstallationIds" | "deniedInstallationIds">,
+  installationId: number
+): boolean {
   if (config.deniedInstallationIds.includes(installationId)) return false;
   return (
     config.allowedInstallationIds.length === 0 ||

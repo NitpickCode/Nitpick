@@ -44793,14 +44793,41 @@ class ModelHttpError extends Error {
         this.status = status;
     }
 }
-async function sleep(milliseconds) {
-    await new Promise((resolve) => setTimeout(resolve, milliseconds));
+async function sleep(milliseconds, signal) {
+    if (!signal) {
+        await new Promise((resolve) => setTimeout(resolve, milliseconds));
+        return;
+    }
+    if (signal.aborted) {
+        const error = new Error("Review processing was cancelled.");
+        error.name = "AbortError";
+        throw error;
+    }
+    await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            signal.removeEventListener("abort", abort);
+            resolve();
+        }, milliseconds);
+        const abort = () => {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", abort);
+            const error = new Error("Review processing was cancelled.");
+            error.name = "AbortError";
+            reject(error);
+        };
+        signal.addEventListener("abort", abort, { once: true });
+    });
 }
-async function requestModel(url, apiKey, model, messages, maxAttempts, retryBaseDelayMs, timeoutMs, onRetry) {
+async function requestModel(url, apiKey, model, messages, maxAttempts, retryBaseDelayMs, timeoutMs, onRetry, signal) {
     let lastError;
     let retriesUsed = 0;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
+            if (signal?.aborted) {
+                const error = new Error("Review processing was cancelled.");
+                error.name = "AbortError";
+                throw error;
+            }
             const response = await fetch(url, {
                 method: "POST",
                 headers: {
@@ -44814,7 +44841,9 @@ async function requestModel(url, apiKey, model, messages, maxAttempts, retryBase
                     response_format: { type: "json_object" },
                     messages,
                 }),
-                signal: AbortSignal.timeout(timeoutMs),
+                signal: signal
+                    ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+                    : AbortSignal.timeout(timeoutMs),
             });
             if (!response.ok) {
                 const error = new ModelHttpError(response.status);
@@ -44823,10 +44852,21 @@ async function requestModel(url, apiKey, model, messages, maxAttempts, retryBase
                 lastError = error;
             }
             else {
-                return { response: await response.text(), retriesUsed };
+                const body = await response.text();
+                if (signal?.aborted) {
+                    const error = new Error("Review processing was cancelled.");
+                    error.name = "AbortError";
+                    throw error;
+                }
+                return { response: body, retriesUsed };
             }
         }
         catch (error) {
+            if (signal?.aborted) {
+                const cancelled = new Error("Review processing was cancelled.");
+                cancelled.name = "AbortError";
+                throw cancelled;
+            }
             if (!isRetryableError(error)) {
                 if (error instanceof ModelHttpError)
                     throw error;
@@ -44838,7 +44878,7 @@ async function requestModel(url, apiKey, model, messages, maxAttempts, retryBase
             retriesUsed += 1;
             onRetry?.();
             const exponentialDelay = retryBaseDelayMs * 2 ** attempt;
-            await sleep(exponentialDelay + Math.random() * Math.max(1, retryBaseDelayMs));
+            await sleep(exponentialDelay + Math.random() * Math.max(1, retryBaseDelayMs), signal);
         }
     }
     throw lastError instanceof ModelHttpError
@@ -44887,22 +44927,32 @@ async function reviewDiff(diff, options) {
     let raw;
     let retriesUsed = 0;
     try {
-        const primary = await requestModel(url, options.apiKey, model, messages, maxAttempts, retryBaseDelayMs, timeoutMs, options.onRetry);
+        const primary = await requestModel(url, options.apiKey, model, messages, maxAttempts, retryBaseDelayMs, timeoutMs, options.onRetry, options.signal);
         raw = primary.response;
         retriesUsed += primary.retriesUsed;
     }
     catch (primaryError) {
+        if (options.signal?.aborted) {
+            const error = new Error("Review processing was cancelled.");
+            error.name = "AbortError";
+            throw error;
+        }
         const primaryMessage = primaryError instanceof Error ? primaryError.message : "unknown model error";
         if (!options.fallbackModel || options.fallbackModel === model) {
             throw new Error(`Nitpick could not complete the model review with "${model}": ${primaryMessage}`);
         }
         try {
             const fallbackBaseURL = options.fallbackBaseURL ?? baseURL;
-            const fallback = await requestModel(`${fallbackBaseURL.replace(/\/+$/, "")}/chat/completions`, options.fallbackApiKey ?? options.apiKey, options.fallbackModel, messages, maxAttempts, retryBaseDelayMs, timeoutMs, options.onRetry);
+            const fallback = await requestModel(`${fallbackBaseURL.replace(/\/+$/, "")}/chat/completions`, options.fallbackApiKey ?? options.apiKey, options.fallbackModel, messages, maxAttempts, retryBaseDelayMs, timeoutMs, options.onRetry, options.signal);
             raw = fallback.response;
             retriesUsed += fallback.retriesUsed;
         }
         catch (fallbackError) {
+            if (options.signal?.aborted) {
+                const error = new Error("Review processing was cancelled.");
+                error.name = "AbortError";
+                throw error;
+            }
             const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : "unknown model error";
             throw new Error(`Nitpick could not complete the model review with "${model}" or fallback "${options.fallbackModel}". ` +
                 `Primary error: ${primaryMessage} Fallback error: ${fallbackMessage}`);

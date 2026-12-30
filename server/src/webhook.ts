@@ -105,6 +105,52 @@ export async function handleWebhook(
   let claimed = false;
   try {
     await dependencies.initializeStorage?.();
+
+    if (dependencies.durableJobs) {
+      const scheduled = await dependencies.durableJobs.scheduleDelivery(
+        deliveryId,
+        jobs
+      );
+      let reviewerReady = true;
+      try {
+        reviewerReady =
+          (await dependencies.isReviewerReady?.()) ?? true;
+      } catch {
+        reviewerReady = false;
+      }
+
+      if (reviewerReady) {
+        try {
+          await dependencies.durableJobs.dispatchPending();
+        } catch {
+          logger.error("webhook_enqueue_failed", {
+            deliveryId,
+            ...(safeEventType ? { eventType: safeEventType } : {}),
+            installationId,
+            outcome: "failed",
+            errorCode: "webhook_enqueue_failed",
+          });
+        }
+      }
+
+      if (!scheduled) {
+        logger.info("webhook_duplicate", {
+          deliveryId,
+          ...(safeEventType ? { eventType: safeEventType } : {}),
+          installationId,
+        });
+        return response(202, "Webhook delivery was already received.");
+      }
+
+      logger.info("webhook_queued", {
+        deliveryId,
+        ...(safeEventType ? { eventType: safeEventType } : {}),
+        installationId,
+      });
+      return response(202, "Webhook accepted.");
+    }
+
+    if (!queue) throw new Error("Review job queue is unavailable.");
     claimed = await deliveries.claimDelivery(deliveryId);
     if (!claimed) {
       logger.info("webhook_duplicate", {

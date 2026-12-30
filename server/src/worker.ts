@@ -27,7 +27,7 @@ import {
   isTrustedAuthorAssociation,
   type AuthorProvidedText,
 } from "../../packages/core/src/reviewer-safety";
-import type { ServerConfig } from "./config";
+import type { ReviewWorkerConfig } from "./config";
 import { installationIsAllowed } from "./config";
 import type {
   DeliveryStore,
@@ -47,15 +47,22 @@ import type {
   RepositoryInfo,
   ReviewRecord,
 } from "./github";
-import type { RateLimitService } from "./rate-limit";
+import {
+  shouldBypassCooldown,
+  type RateLimitService,
+} from "./rate-limit";
 
 export interface ReviewWorkerDependencies {
-  config: ServerConfig;
+  config: ReviewWorkerConfig;
   deliveries: DeliveryStore;
   rateLimiter: RateLimitService;
-  createGitHubApi(installationId: number): Promise<GitHubApi>;
+  createGitHubApi(
+    installationId: number,
+    signal?: AbortSignal
+  ): Promise<GitHubApi>;
   logger: ServerLogger;
   now?: () => Date;
+  signal?: AbortSignal;
 }
 
 interface ReviewContext {
@@ -124,6 +131,13 @@ function logWorker(
   logger[level](event, fields);
 }
 
+function throwIfCancelled(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const error = new Error("Review processing was cancelled.");
+  error.name = "AbortError";
+  throw error;
+}
+
 function isCurrent(
   dependencies: ReviewWorkerDependencies,
   job: ReviewJob
@@ -167,7 +181,9 @@ async function publish(
   reviewers: string[] = []
 ): Promise<void> {
   const publishStartedAt = Date.now();
+  throwIfCancelled(dependencies.signal);
   if (!(await isCurrent(dependencies, job))) return;
+  throwIfCancelled(dependencies.signal);
   if (dependencies.config.dryRun) {
     logWorker(
       dependencies.logger,
@@ -182,12 +198,18 @@ async function publish(
     );
     return;
   }
+  throwIfCancelled(dependencies.signal);
   await api.publishCheck(job.owner, job.repo, context.pull.headSha, decision);
+  throwIfCancelled(dependencies.signal);
   if (!(await isCurrent(dependencies, job))) return;
   let publishedComment = comment;
   if (reviewers.length > 0) {
     try {
+      throwIfCancelled(dependencies.signal);
+      if (!(await isCurrent(dependencies, job))) return;
+      throwIfCancelled(dependencies.signal);
       await api.requestHumanReviewers(job.owner, job.repo, job.pullNumber, reviewers);
+      throwIfCancelled(dependencies.signal);
     } catch {
       logWorker(
         dependencies.logger,
@@ -201,7 +223,9 @@ async function publish(
         "\n\nNitpick could not request the policy-selected reviewers automatically. Please request human review manually.";
     }
   }
+  throwIfCancelled(dependencies.signal);
   if (!(await isCurrent(dependencies, job))) return;
+  throwIfCancelled(dependencies.signal);
   await api.upsertStickyComment(job.owner, job.repo, job.pullNumber, publishedComment);
 }
 
@@ -472,8 +496,7 @@ async function runReview(
     return { outcome: "skipped_stale", retriesUsed: 0 };
   }
 
-  const bypassCooldown =
-    job.trigger === "check_suite" || job.trigger === "pull_request_review";
+  const bypassCooldown = shouldBypassCooldown(job.trigger);
   const rateDecision = await dependencies.rateLimiter.checkAndRecord({
     installationId: job.installationId,
     owner: job.owner,
@@ -567,6 +590,7 @@ async function runReview(
           },
     requireScoring: true,
     authorText,
+    signal: dependencies.signal,
     onRetry: () => {
       failureTarget.retriesUsed += 1;
     },
@@ -671,7 +695,10 @@ async function processReviewJob(
   if (!(await isCurrent(dependencies, job))) {
     return { outcome: "skipped_stale", retriesUsed: 0 };
   }
-  const api = await dependencies.createGitHubApi(job.installationId);
+  const api = await dependencies.createGitHubApi(
+    job.installationId,
+    dependencies.signal
+  );
   failureTarget.api = api;
   if (job.trigger === "issue_comment") {
     if (!job.actorLogin || !(await api.hasWriteAccess(job.owner, job.repo, job.actorLogin))) {
@@ -742,7 +769,12 @@ async function publishInternalError(
   job: ReviewJob,
   target: FailureTarget
 ): Promise<void> {
-  if (dependencies.config.dryRun || !target.api || !target.headSha) return;
+  if (
+    dependencies.config.dryRun ||
+    dependencies.signal?.aborted ||
+    !target.api ||
+    !target.headSha
+  ) return;
   let current = false;
   try {
     current = await dependencies.deliveries.isCurrent(job);
@@ -750,6 +782,7 @@ async function publishInternalError(
     return;
   }
   if (!current) return;
+  if (dependencies.signal?.aborted) return;
   const message = "Nitpick hit an internal error. Re-request a review to retry.";
   const decision: CheckRunDecision = {
     name: NITPICK_SERVER_CHECK_NAME,
@@ -760,12 +793,20 @@ async function publishInternalError(
   };
   target.checkConclusion = "failure";
   try {
+    if (dependencies.signal?.aborted || !(await dependencies.deliveries.isCurrent(job))) {
+      return;
+    }
     await target.api.publishCheck(job.owner, job.repo, target.headSha, decision);
   } catch {
     // Best-effort reporting must not replace the sanitized worker error.
   }
   try {
-    if (!dependencies.config.dryRun && target.api) {
+    if (
+      !dependencies.config.dryRun &&
+      !dependencies.signal?.aborted &&
+      target.api &&
+      await dependencies.deliveries.isCurrent(job)
+    ) {
       await target.api.upsertStickyComment(
         job.owner,
         job.repo,
@@ -786,6 +827,7 @@ export async function processServerJob(
   const target: FailureTarget = { retriesUsed: 0 };
   logWorker(dependencies.logger, "info", "worker_started", job, "started", startedAt);
   try {
+    throwIfCancelled(dependencies.signal);
     if (dependencies.config.disabled) {
       logWorker(
         dependencies.logger,
@@ -824,6 +866,7 @@ export async function processServerJob(
     } else {
       result = await processReviewJob(dependencies, job, target);
     }
+    throwIfCancelled(dependencies.signal);
     logWorker(
       dependencies.logger,
       "info",

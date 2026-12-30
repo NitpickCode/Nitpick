@@ -5,7 +5,8 @@
   "main": "dist/server/src/index.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "start": "func start"
+    "start": "func start",
+    "start:reviewer": "node dist/server/src/reviewer-server.js"
   },
   "dependencies": {
     "@azure/data-tables": "^13.3.0",

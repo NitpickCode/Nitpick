@@ -138,9 +138,14 @@ export interface ReviewJobQueue {
 }
 
 export interface WebhookDependencies {
-  config: import("./config").ServerConfig;
+  config: import("./config").WebhookConfig;
   deliveries: DeliveryStore;
-  queue: ReviewJobQueue;
+  queue?: ReviewJobQueue;
+  durableJobs?: {
+    scheduleDelivery(deliveryId: string, jobs: UnscheduledJob[]): Promise<boolean>;
+    dispatchPending(): Promise<number>;
+  };
   logger: ServerLogger;
   initializeStorage?: () => Promise<void>;
+  isReviewerReady?: () => Promise<boolean>;
 }
