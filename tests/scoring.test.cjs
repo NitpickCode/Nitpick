@@ -24,6 +24,13 @@ test("small safe changes retain high confidence without human review", () => {
   assert.equal(result.humanReviewNeeded, false);
 });
 
+test("safe changes can retain a perfect score without human review", () => {
+  const result = calculateSureOMeter({ ...base, modelConfidence: 100 });
+  assert.equal(result.score, 100);
+  assert.equal(result.modelConfidence, 100);
+  assert.equal(result.humanReviewNeeded, false);
+});
+
 test("large changes need human review and lower the score", () => {
   const result = calculateSureOMeter({
     ...base,
@@ -31,7 +38,7 @@ test("large changes need human review and lower the score", () => {
     deletions: 151,
   });
   assert.equal(result.size, "large");
-  assert.equal(result.score, 81);
+  assert.equal(result.score, 79);
   assert.equal(result.humanReviewNeeded, true);
 });
 
@@ -66,10 +73,17 @@ test("findings need human review", () => {
 });
 
 test("reviewer-directed text forces human review", () => {
-  const result = calculateSureOMeter({ ...base, reviewerDirectedText: true });
+  const result = calculateSureOMeter({
+    ...base,
+    modelConfidence: 100,
+    reviewerDirectedText: true,
+  });
   assert.equal(result.humanReviewNeeded, true);
   assert.equal(result.reviewerDirectedText, true);
+  assert.equal(result.modelConfidence, 100);
+  assert.equal(result.score, 79);
   assert.ok(result.humanReviewReasons.includes("PR text appears to address the reviewer."));
+  assert.ok(result.humanReviewReasons.includes("Sure-o-meter score is below 80."));
 });
 
 test("untrusted author association forces human review", () => {

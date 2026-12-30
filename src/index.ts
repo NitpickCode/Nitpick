@@ -9,8 +9,14 @@ import {
   LEGACY_NITPICK_BOT_LOGIN,
   MAX_DIFF_CHARS,
   NITPICK_BOT_LOGIN,
-  NITPICK_CHECK_NAME,
 } from "../packages/core/src/constants";
+import {
+  getCiStatus,
+  getFailingCiChecks,
+  identifyNitpickActionCheckRuns,
+  type NitpickActionCheckIdentity,
+  type CiWorkflowJob,
+} from "../packages/core/src/check-run";
 import { buildStatusComment, formatSureOMeter } from "../packages/core/src/review-comment";
 import { calculateSureOMeter } from "../packages/core/src/scoring";
 import {
@@ -190,6 +196,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "unknown error";
 }
 
+function positiveInteger(value: string): number | undefined {
+  const parsed = Number(value.trim());
+  return value.trim() && Number.isSafeInteger(parsed) && parsed > 0
+    ? parsed
+    : undefined;
+}
+
 async function runAction() {
   const githubToken = core.getInput("github-token");
   const reviewToken = core.getInput("review-token");
@@ -199,6 +212,11 @@ async function runAction() {
   const baseURL = core.getInput("ai-base-url") || DEFAULT_BASE_URL;
   const apiKey = core.getInput("ai-api-key") || process.env.AI_API_KEY || "";
   const model = core.getInput("model") || DEFAULT_MODEL;
+  const workflowIdentity: NitpickActionCheckIdentity = {
+    currentCheckRunId: positiveInteger(core.getInput("check-run-id")),
+    workflowName: core.getInput("workflow-name") || process.env.GITHUB_WORKFLOW,
+    jobName: core.getInput("job-name") || process.env.GITHUB_JOB,
+  };
 
   if (reviewToken) core.setSecret(reviewToken);
   if (privateKey) core.setSecret(privateKey);
@@ -447,32 +465,52 @@ async function runAction() {
     authorTrusted,
     findingsCount: result.findings.length,
   });
-  const otherCheckRuns = checkRuns.check_runs.filter(
-    (checkRun) => checkRun.name !== NITPICK_CHECK_NAME
-  );
-  const failedChecks = otherCheckRuns.filter(
-    (checkRun) =>
-      checkRun.status === "completed" &&
-      ["failure", "cancelled", "timed_out", "action_required"].includes(
-        checkRun.conclusion ?? ""
+  const ciCheckRuns = await identifyNitpickActionCheckRuns(
+    checkRuns.check_runs.map((checkRun) => ({
+      name: checkRun.name,
+      status: checkRun.status,
+      conclusion: checkRun.conclusion,
+      id: checkRun.id,
+      url: checkRun.url,
+      checkSuiteId: checkRun.check_suite?.id,
+    })),
+    workflowIdentity,
+    async (checkRun) => {
+      if (typeof checkRun.checkSuiteId !== "number") return [];
+      const workflowRuns = await readOctokit.paginate(
+        readOctokit.rest.actions.listWorkflowRunsForRepo,
+        {
+          owner,
+          repo,
+          check_suite_id: checkRun.checkSuiteId,
+          per_page: 100,
+        }
+      );
+      const jobsByRun = await Promise.all(
+        workflowRuns.map((run) =>
+          readOctokit.paginate(readOctokit.rest.actions.listJobsForWorkflowRun, {
+            owner,
+            repo,
+            run_id: run.id,
+            per_page: 100,
+          })
+        )
+      );
+      return jobsByRun.flat().map(
+        (job): CiWorkflowJob => ({
+          name: job.name,
+          workflowName: job.workflow_name,
+          checkRunUrl: job.check_run_url,
+        })
+      );
+    },
+    () =>
+      core.warning(
+        "Could not verify an Action check's workflow/job identity; treating it as external CI."
       )
   );
-  const passingChecks = otherCheckRuns.filter(
-    (checkRun) =>
-      checkRun.status === "completed" &&
-      ["success", "neutral", "skipped"].includes(checkRun.conclusion ?? "")
-  );
-  const pendingChecks = otherCheckRuns.filter(
-    (checkRun) =>
-      checkRun.status !== "completed" ||
-      (!passingChecks.includes(checkRun) && !failedChecks.includes(checkRun))
-  );
-  const ciStatus =
-    failedChecks.length > 0
-      ? "failing"
-      : pendingChecks.length > 0 || otherCheckRuns.length === 0
-        ? "pending"
-        : "passed";
+  const ciStatus = getCiStatus(ciCheckRuns);
+  const failedChecks = getFailingCiChecks(ciCheckRuns);
   core.info(
     `Nitpick found ${result.findings.length} issue(s)` +
       `${truncated ? " (diff truncated)" : ""}${parsed ? "" : " (incomplete model response)"}` +

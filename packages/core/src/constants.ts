@@ -1,4 +1,3 @@
-export const NITPICK_CHECK_NAME = "Nitpick / review";
 export const NITPICK_SERVER_CHECK_NAME = "Nitpick";
 export const NITPICK_BOT_LOGIN = "nitpick-ai";
 export const LEGACY_NITPICK_BOT_LOGIN = "Nitpick-Bot";

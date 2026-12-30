@@ -2,7 +2,12 @@ import { createAppAuth } from "@octokit/auth-app";
 import { Octokit } from "@octokit/rest";
 import { NITPICK_COMMENT_MARKER } from "../../packages/core/src/review-comment";
 import { NITPICK_SERVER_CHECK_NAME } from "../../packages/core/src/constants";
-import type { CheckRunDecision } from "../../packages/core/src/check-run";
+import {
+  identifyNitpickActionCheckRuns,
+  type CheckRunDecision,
+  type CiWorkflowJob,
+  type NitpickActionCheckIdentity,
+} from "../../packages/core/src/check-run";
 import type { ReviewVote } from "../../packages/core/src/policy";
 import type { ServerConfig } from "./config";
 
@@ -52,6 +57,11 @@ export interface CheckRunRecord {
   name: string;
   status: string;
   conclusion: string | null;
+  id?: number;
+  url?: string;
+  checkSuiteId?: number;
+  isNitpickAction?: boolean;
+  identityLookupFailed?: boolean;
 }
 
 export interface GitHubApi {
@@ -67,7 +77,12 @@ export interface GitHubApi {
     path: ".nitpick.yml",
     ref: string
   ): Promise<string | null>;
-  getCheckRuns(owner: string, repo: string, ref: string): Promise<CheckRunRecord[]>;
+  getCheckRuns(
+    owner: string,
+    repo: string,
+    ref: string,
+    identity?: NitpickActionCheckIdentity
+  ): Promise<CheckRunRecord[]>;
   getReviews(owner: string, repo: string, pullNumber: number): Promise<ReviewRecord[]>;
   hasWriteAccess(owner: string, repo: string, login: string): Promise<boolean>;
   getUserType(login: string): Promise<string>;
@@ -243,7 +258,8 @@ export class OctokitGitHubApi implements GitHubApi {
   async getCheckRuns(
     owner: string,
     repo: string,
-    ref: string
+    ref: string,
+    identity: NitpickActionCheckIdentity = {}
   ): Promise<CheckRunRecord[]> {
     const checks = await this.octokit.paginate(this.octokit.rest.checks.listForRef, {
       owner,
@@ -251,11 +267,43 @@ export class OctokitGitHubApi implements GitHubApi {
       ref,
       per_page: 100,
     });
-    return checks.map((check) => ({
+    const checkRuns = checks.map((check) => ({
       name: check.name,
       status: check.status,
       conclusion: check.conclusion,
+      id: check.id,
+      url: check.url,
+      checkSuiteId: check.check_suite?.id,
     }));
+    return identifyNitpickActionCheckRuns(checkRuns, identity, async (checkRun) => {
+      if (typeof checkRun.checkSuiteId !== "number") return [];
+      const workflowRuns = await this.octokit.paginate(
+        this.octokit.rest.actions.listWorkflowRunsForRepo,
+        {
+          owner,
+          repo,
+          check_suite_id: checkRun.checkSuiteId,
+          per_page: 100,
+        }
+      );
+      const jobsByRun = await Promise.all(
+        workflowRuns.map((run) =>
+          this.octokit.paginate(this.octokit.rest.actions.listJobsForWorkflowRun, {
+            owner,
+            repo,
+            run_id: run.id,
+            per_page: 100,
+          })
+        )
+      );
+      return jobsByRun.flat().map(
+        (job): CiWorkflowJob => ({
+          name: job.name,
+          workflowName: job.workflow_name,
+          checkRunUrl: job.check_run_url,
+        })
+      );
+    });
   }
 
   async getReviews(owner: string, repo: string, pullNumber: number): Promise<ReviewRecord[]> {

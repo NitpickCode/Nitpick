@@ -496,7 +496,10 @@ async function runReview(
   }
 
   const [checkRuns, approvalContext] = await Promise.all([
-    api.getCheckRuns(job.owner, job.repo, context.pull.headSha),
+    api.getCheckRuns(job.owner, job.repo, context.pull.headSha, {
+      workflowName: dependencies.config.nitpickWorkflowName,
+      jobName: dependencies.config.nitpickJobName,
+    }),
     getApprovalContext(
       api,
       job.owner,
@@ -624,6 +627,9 @@ async function runReview(
     reviewerNote,
     ...policyNotes,
     ...evaluation.reasons,
+    ...(checkRuns.some((checkRun) => checkRun.identityLookupFailed)
+      ? ["Could not verify an Action check's workflow/job identity; treating it as external CI."]
+      : []),
     ...(evaluation.overrideApplied
       ? ["The configured low-risk override removed the human-approval requirement."]
       : []),

@@ -37,6 +37,7 @@ on:
     types: [completed]
 
 permissions:
+  actions: read
   contents: read
   issues: read
   pull-requests: write
@@ -49,9 +50,16 @@ jobs:
     steps:
       - uses: NitpickCode/nitpick@v1
         with:
+          check-run-id: ${{ job.check_run_id }}
+          workflow-name: ${{ github.workflow }}
+          job-name: review
           review-token: ${{ secrets.NITPICK_REVIEW_TOKEN }}
           ai-api-key: ${{ secrets.GEMINI_API_KEY }}
 ```
+
+Pass `job.check_run_id` to identify this run directly. `workflow-name` defaults to
+`GITHUB_WORKFLOW`; set `job-name` to the Actions job's display name (the job ID is
+sufficient when no explicit `name` is set). Update `job-name` if you rename the job.
 
 3. Open a pull request. Nitpick posts one comment with what it found and a suggested
    fix, and the check fails if it finds anything.
@@ -73,8 +81,9 @@ then add the App ID and private key as secrets.
    says it is waiting; when the `CI` workflow completes, Nitpick runs again. Failing
    checks are named in the comment and prevent approval.
 
-The workflow's `GITHUB_TOKEN` reads the PR, linked issues, and check status; it needs
-`contents: read`, `issues: read`, `pull-requests: write`, and `checks: read`.
+The workflow's `GITHUB_TOKEN` reads the PR, linked issues, check status, and workflow
+job metadata; it needs `actions: read`, `contents: read`, `issues: read`,
+`pull-requests: write`, and `checks: read`.
 The review token is used for all writes so approvals appear from `nitpick-ai`.
 If `NITPICK_REVIEW_TOKEN` is missing, invalid, or expired, Nitpick logs a warning and
 falls back to `GITHUB_TOKEN` for COMMENT reviews only; it will never approve with the
@@ -212,7 +221,7 @@ The CLI exits 1 when it finds an issue, 2 when it cannot complete a review, and 
 | --- | --- |
 | `Nitpick needs an AI provider key` | The `ai-api-key` input arrived empty. Check that the secret's name matches the workflow (`secrets.GEMINI_API_KEY`), that an organisation secret is shared with this repository, and re-run the job after adding a secret, since runs only read secrets when they start. Pull requests from forks and from Dependabot get no secrets at all: see [Pull requests from forks](#pull-requests-from-forks), or add the key under **Settings → Secrets and variables → Dependabot**. |
 | `Not Found` from `getRepoInstallation` | You passed deprecated `app-id` and `private-key` inputs, but the GitHub App isn't installed on this repository. Install it and include the repository. |
-| `Resource not accessible by integration` | The workflow is missing `pull-requests: write` or `checks: read`, or the review token lacks **Pull requests: Read and write**. |
+| `Resource not accessible by integration` | The workflow is missing `actions: read`, `pull-requests: write`, or `checks: read`, or the review token lacks **Pull requests: Read and write**. |
 | Private key error | The `private-key` secret must be the whole `.pem` file, including the `BEGIN` and `END` lines. The App's client secret is a different value and will not work. |
 | Review-token fallback warning | Check that `NITPICK_REVIEW_TOKEN` is shared with the repository, has not expired, and has **Pull requests: Read and write**. The run continues with comment-only reviews. |
 | Bot approved, but the pull request still says "Review required" | Branch protection may require a separate human approval. Keep the required human review rule or adjust branch protection as needed. |
