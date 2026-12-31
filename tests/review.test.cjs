@@ -90,6 +90,72 @@ test("review call preserves a valid finding", async () => {
   }
 });
 
+test("truncated reviews keep whole lines, warn the model, and preserve visible findings", async () => {
+  const originalFetch = global.fetch;
+  let request;
+  global.fetch = async (_url, init) => {
+    request = JSON.parse(init.body);
+    return new Response(
+      JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              summary: "Reviewed the supplied portion.",
+              findings: [validFinding],
+            }),
+          },
+        }],
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const outcome = await reviewDiff(
+      "first line\nsecond line continues past the limit\nthird line\n",
+      { apiKey: "test-key", maxAttempts: 1, maxDiffChars: 15 }
+    );
+
+    assert.equal(outcome.parsed, true);
+    assert.equal(outcome.truncated, true);
+    assert.deepEqual(outcome.result.findings, [validFinding]);
+
+    const [systemMessage, userMessage] = request.messages;
+    assert.match(systemMessage.content, /incomplete and ends at a truncation boundary/i);
+    assert.match(systemMessage.content, /not the actual end\s+of the source file/i);
+    assert.match(systemMessage.content, /Do not report missing code, incomplete declarations/i);
+    assert.match(userMessage.content, /This diff is incomplete and ends at a truncation boundary/i);
+    assert.match(userMessage.content, /<diff>\nfirst line\n\n<\/diff>/);
+    assert.doesNotMatch(userMessage.content, /second line/);
+
+    const comment = buildStatusComment(
+      outcome,
+      {
+        risk: "low",
+        riskReason: "No notable risk.",
+        size: "small",
+        linesChanged: 1,
+        filesChanged: 1,
+        modelConfidence: 90,
+        score: 90,
+        intentCapApplied: false,
+        intentCapReason: "",
+        reviewerDirectedText: false,
+        authorTrusted: true,
+        humanReviewNeeded: false,
+        humanReviewReasons: [],
+      },
+      [],
+      15
+    );
+    assert.match(comment, /Nitpick review incomplete/);
+    assert.match(comment, /nothing was approved/);
+    assert.match(comment, /Wrong total/);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
 test("missing summary makes an otherwise valid finding incomplete", async () => {
   const outcome = await reviewPayload({ findings: [validFinding] });
 

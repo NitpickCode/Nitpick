@@ -69,9 +69,22 @@ export function calculateSureOMeter(input: SureOMeterInput): SureOMeter {
   const intentCapReason = input.statedGoalPresent
     ? "the stated goal could not be verified"
     : "no stated goal was available to verify";
-  const score = intentCapApplied ? Math.min(scoreBeforeIntentCap, 70) : scoreBeforeIntentCap;
+  const scoreBeforeHumanReviewCap = intentCapApplied
+    ? Math.min(scoreBeforeIntentCap, 70)
+    : scoreBeforeIntentCap;
+  const humanReviewNeeded =
+    scoreBeforeHumanReviewCap < SURE_O_METER_THRESHOLD ||
+    risk === "high" ||
+    size === "large" ||
+    !input.statedGoalPresent ||
+    !input.intentVerified ||
+    input.reviewerDirectedText ||
+    !input.authorTrusted ||
+    input.findingsCount > 0;
+  const score = humanReviewNeeded
+    ? Math.min(scoreBeforeHumanReviewCap, SURE_O_METER_THRESHOLD - 1)
+    : scoreBeforeHumanReviewCap;
   const humanReviewReasons: string[] = [];
-
   if (risk === "high") humanReviewReasons.push(`High risk: ${riskReason}`);
   if (size === "large") humanReviewReasons.push("The change is large.");
   if (score < SURE_O_METER_THRESHOLD) {
@@ -104,7 +117,7 @@ export function calculateSureOMeter(input: SureOMeterInput): SureOMeter {
     intentCapReason,
     reviewerDirectedText: input.reviewerDirectedText,
     authorTrusted: input.authorTrusted,
-    humanReviewNeeded: humanReviewReasons.length > 0,
+    humanReviewNeeded,
     humanReviewReasons,
   };
 }

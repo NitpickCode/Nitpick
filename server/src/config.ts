@@ -14,6 +14,8 @@ export interface ServerConfig {
   storageAccountName?: string;
   disabled: boolean;
   dryRun: boolean;
+  nitpickWorkflowName: string;
+  nitpickJobName: string;
   allowedInstallationIds: number[];
   deniedInstallationIds: number[];
   maxWebhookBodyBytes: number;
@@ -116,6 +118,8 @@ export function loadServerConfig(env: NodeJS.ProcessEnv): ServerConfig {
     storageAccountName,
     disabled: rawDisabled === "true",
     dryRun: rawDryRun === "true",
+    nitpickWorkflowName: env.NITPICK_WORKFLOW_NAME?.trim() || "Nitpick",
+    nitpickJobName: env.NITPICK_JOB_NAME?.trim() || "review",
     allowedInstallationIds,
     deniedInstallationIds,
     maxWebhookBodyBytes: integerSetting(env, "MAX_WEBHOOK_BODY_BYTES", 1_000_000, 1),

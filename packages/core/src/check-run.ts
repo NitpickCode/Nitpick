@@ -7,20 +7,107 @@ export interface CiCheckRun {
   name: string;
   status: string;
   conclusion: string | null;
+  id?: number;
+  url?: string;
+  checkSuiteId?: number;
+  isNitpickAction?: boolean;
+  identityLookupFailed?: boolean;
 }
 
-export function getCiStatus(checkRuns: CiCheckRun[]): CiStatus {
-  const externalChecks = checkRuns.filter(
-    (checkRun) => checkRun.name !== NITPICK_SERVER_CHECK_NAME
+export interface CiWorkflowJob {
+  name: string;
+  workflowName: string | null;
+  checkRunUrl?: string;
+}
+
+export interface NitpickActionCheckIdentity {
+  currentCheckRunId?: number;
+  workflowName?: string;
+  jobName?: string;
+}
+
+export async function identifyNitpickActionCheckRuns(
+  checkRuns: CiCheckRun[],
+  identity: NitpickActionCheckIdentity,
+  listWorkflowJobs: (checkRun: CiCheckRun) => Promise<CiWorkflowJob[]>,
+  onIdentityLookupError?: (error: unknown) => void
+): Promise<CiCheckRun[]> {
+  const hasWorkflowIdentity = Boolean(identity.workflowName && identity.jobName);
+  const actionChecks = await Promise.all(
+    checkRuns
+      .filter(
+        (checkRun) =>
+          hasWorkflowIdentity &&
+          !(
+            typeof identity.currentCheckRunId === "number" &&
+            checkRun.id === identity.currentCheckRunId
+          ) &&
+          checkRun.name === identity.jobName &&
+          typeof checkRun.checkSuiteId === "number"
+      )
+      .map(async (checkRun) => {
+        try {
+          const jobs = await listWorkflowJobs(checkRun);
+          const ownCheckRunUrls = new Set(
+            jobs
+              .filter(
+                (job) =>
+                  job.workflowName === identity.workflowName &&
+                  job.name === identity.jobName &&
+                  job.checkRunUrl
+              )
+              .map((job) => job.checkRunUrl)
+          );
+          return {
+            checkRun,
+            isNitpickAction: Boolean(checkRun.url && ownCheckRunUrls.has(checkRun.url)),
+          };
+        } catch (error) {
+          onIdentityLookupError?.(error);
+          return { checkRun, isNitpickAction: false, identityLookupFailed: true };
+        }
+      })
   );
-  const failed = externalChecks.some(
+  const ownCheckRunUrls = new Set(
+    actionChecks
+      .filter((checkRun) => checkRun.isNitpickAction)
+      .map((checkRun) => checkRun.checkRun.url)
+  );
+  const identityLookupFailures = new Set(
+    actionChecks
+      .filter((checkRun) => checkRun.identityLookupFailed)
+      .map((checkRun) => checkRun.checkRun)
+  );
+  return checkRuns.map((checkRun) => ({
+    ...checkRun,
+    isNitpickAction:
+      (typeof identity.currentCheckRunId === "number" &&
+        checkRun.id === identity.currentCheckRunId) ||
+      Boolean(checkRun.url && ownCheckRunUrls.has(checkRun.url)),
+    ...(identityLookupFailures.has(checkRun) ? { identityLookupFailed: true } : {}),
+  }));
+}
+
+function getExternalCheckRuns(checkRuns: CiCheckRun[]): CiCheckRun[] {
+  return checkRuns.filter(
+    (checkRun) =>
+      checkRun.name !== NITPICK_SERVER_CHECK_NAME && checkRun.isNitpickAction !== true
+  );
+}
+
+export function getFailingCiChecks(checkRuns: CiCheckRun[]): CiCheckRun[] {
+  return getExternalCheckRuns(checkRuns).filter(
     (checkRun) =>
       checkRun.status === "completed" &&
       ["failure", "cancelled", "timed_out", "action_required"].includes(
         checkRun.conclusion ?? ""
       )
   );
-  if (failed) return "failing";
+}
+
+export function getCiStatus(checkRuns: CiCheckRun[]): CiStatus {
+  const externalChecks = getExternalCheckRuns(checkRuns);
+  if (getFailingCiChecks(checkRuns).length > 0) return "failing";
   if (
     externalChecks.length === 0 ||
     externalChecks.some(

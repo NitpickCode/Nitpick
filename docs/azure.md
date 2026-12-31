@@ -11,6 +11,7 @@ Configure the App with these repository permissions:
 
 | Permission | Access |
 | --- | --- |
+| Actions | Read-only |
 | Pull requests | Read and write |
 | Checks | Read and write |
 | Contents | Read-only |
@@ -35,6 +36,11 @@ App managed identity access to read those secrets.
 
 The App must be installed on repositories it reviews. For local development, create a
 test App and install it on a test repository rather than using a production installation.
+
+When the hosted reviewer also needs to recognize the GitHub Action's check, configure
+`NITPICK_WORKFLOW_NAME` and `NITPICK_JOB_NAME` to the workflow and job display names.
+They default to `Nitpick` and `review`. If the metadata is unavailable or does not
+match, the check remains an external CI check.
 
 ## Branch protection
 
